@@ -1,0 +1,1 @@
+CareerOS helps college students at every stage—from first-year beginners to advanced builders—discover matching tech roles, follow a priority-ordered skill checklist, and study from verified  resources.

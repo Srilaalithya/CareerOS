@@ -1,0 +1,741 @@
+{
+  "entities": {
+    "StudentProfile": {
+      "title": "StudentProfile",
+      "description": "College student academic and career profile keyed by a unique application-generated Student ID.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique application-generated student identifier (e.g., COS-7K9M2P4Q8R)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Student full name."
+        },
+        "yearOfStudy": {
+          "type": "string",
+          "enum": ["1st Year", "2nd Year", "3rd Year", "4th Year", "Graduate"],
+          "description": "Current college year of study."
+        },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "College branch or academic major (e.g., Computer Science, ECE)."
+        },
+        "skillLevel": {
+          "type": "string",
+          "enum": ["Beginner", "Intermediate", "Advanced"],
+          "description": "Self-assessed overall technical proficiency."
+        },
+        "currentSkills": {
+          "type": "array",
+          "description": "List of skills currently known by the student (max 30)."
+        },
+        "areasOfInterest": {
+          "type": "array",
+          "description": "Domains and academic areas of interest (max 20)."
+        },
+        "careerInterests": {
+          "type": "array",
+          "description": "Target career paths or roles the student is exploring (max 20)."
+        },
+        "activePlanId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of the student's currently selected career plan."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": [
+        "studentId",
+        "name",
+        "yearOfStudy",
+        "branch",
+        "skillLevel",
+        "currentSkills",
+        "areasOfInterest",
+        "careerInterests",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CareerSuggestionSet": {
+      "title": "CareerSuggestionSet",
+      "description": "AI-generated personalized career recommendations for a student.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner student ID."
+        },
+        "profileFingerprint": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160,
+          "description": "Fingerprint of profile inputs used to generate these suggestions."
+        },
+        "suggestions": {
+          "type": "array",
+          "description": "Array of personalized career suggestions (max 8)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["studentId", "profileFingerprint", "suggestions", "createdAt", "updatedAt"]
+    },
+    "CareerPlan": {
+      "title": "CareerPlan",
+      "description": "Selected career path and overall roadmap metadata for a student.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "careerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "careerTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "jobDescription": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "totalSkillsCount": {
+          "type": "integer"
+        },
+        "completedSkillsCount": {
+          "type": "integer"
+        },
+        "architectureVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "evaluationModuleReady": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "careerId",
+        "careerTitle",
+        "jobDescription",
+        "summary",
+        "totalSkillsCount",
+        "completedSkillsCount",
+        "architectureVersion",
+        "evaluationModuleReady",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoadmapSkill": {
+      "title": "RoadmapSkill",
+      "description": "An individual prioritized skill node and its interactive checklist inside a career plan.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "phase": {
+          "type": "string",
+          "enum": ["Foundations", "Core Stack", "Internship Readiness"]
+        },
+        "priorityOrder": {
+          "type": "integer"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["existing", "required"]
+        },
+        "whyItMatters": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "learningOpportunity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "estimatedHours": {
+          "type": "integer"
+        },
+        "checklist": {
+          "type": "array",
+          "description": "Actionable checklist sub-tasks for mastering this skill (max 10)."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "isCompleted": {
+          "type": "boolean"
+        },
+        "futureEvaluationSlot": {
+          "type": "object",
+          "description": "Architectural hook reserved for upcoming Project Evaluation modules."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "planId",
+        "name",
+        "phase",
+        "priorityOrder",
+        "category",
+        "whyItMatters",
+        "learningOpportunity",
+        "estimatedHours",
+        "checklist",
+        "notes",
+        "isCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SkillResourceCache": {
+      "title": "SkillResourceCache",
+      "description": "Search-grounded free learning resources cached per skill in a career plan.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "skillId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "skillName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "studySummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "resources": {
+          "type": "array",
+          "description": "Verified free learning resources (max 15)."
+        },
+        "groundingSources": {
+          "type": "array",
+          "description": "Direct Google Search grounding sources (max 15)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "planId",
+        "skillId",
+        "skillName",
+        "studySummary",
+        "resources",
+        "groundingSources",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectSuggestionSet": {
+      "title": "ProjectSuggestionSet",
+      "description": "3 AI-curated portfolio projects (Beginner, Intermediate, Advanced) tailored to a student's active career plan.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "careerTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "projects": {
+          "type": "array",
+          "description": "Exactly 3 suggested projects (Beginner, Intermediate, Advanced)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["studentId", "planId", "careerTitle", "projects", "createdAt", "updatedAt"]
+    },
+    "StudentProjectWorkspace": {
+      "title": "StudentProjectWorkspace",
+      "description": "Active student project workspace tracking custom details, progress, GitHub repo URL, uploaded files, and submission status.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "careerTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "problemStatement": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 3000
+        },
+        "difficultyLevel": {
+          "type": "string",
+          "enum": ["Beginner", "Intermediate", "Advanced"]
+        },
+        "skillsRequired": {
+          "type": "array"
+        },
+        "technologies": {
+          "type": "array"
+        },
+        "functionalRequirements": {
+          "type": "array"
+        },
+        "expectedOutcome": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1500
+        },
+        "evaluationCriteria": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["not_started", "in_progress", "submitted"]
+        },
+        "progressPercent": {
+          "type": "integer"
+        },
+        "progressNotes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "completedRequirements": {
+          "type": "array"
+        },
+        "githubRepoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "liveDemoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "uploadedFiles": {
+          "type": "array",
+          "description": "Supported project deliverable attachments stored safely (max 5 files)."
+        },
+        "submissionCount": {
+          "type": "integer"
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSubmittedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "planId",
+        "careerTitle",
+        "title",
+        "problemStatement",
+        "description",
+        "difficultyLevel",
+        "skillsRequired",
+        "technologies",
+        "functionalRequirements",
+        "expectedOutcome",
+        "evaluationCriteria",
+        "status",
+        "progressPercent",
+        "progressNotes",
+        "completedRequirements",
+        "githubRepoUrl",
+        "liveDemoUrl",
+        "uploadedFiles",
+        "submissionCount",
+        "startedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectSubmissionRecord": {
+      "title": "ProjectSubmissionRecord",
+      "description": "Immutable submission history snapshot associated with a student profile and project workspace.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "careerTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "projectTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "difficultyLevel": {
+          "type": "string",
+          "enum": ["Beginner", "Intermediate", "Advanced"]
+        },
+        "version": {
+          "type": "integer"
+        },
+        "githubRepoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "liveDemoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "progressNotes": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "progressPercent": {
+          "type": "integer"
+        },
+        "completedRequirements": {
+          "type": "array"
+        },
+        "uploadedFiles": {
+          "type": "array"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["submitted"]
+        },
+        "submittedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "projectId",
+        "planId",
+        "careerTitle",
+        "projectTitle",
+        "difficultyLevel",
+        "version",
+        "githubRepoUrl",
+        "liveDemoUrl",
+        "progressNotes",
+        "progressPercent",
+        "completedRequirements",
+        "uploadedFiles",
+        "status",
+        "submittedAt"
+      ]
+    },
+    "ProjectEvaluationReport": {
+      "title": "ProjectEvaluationReport",
+      "description": "AI-powered structured evaluation report and objective automated verification results linked to a student project submission.",
+      "type": "object",
+      "properties": {
+        "studentId": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 64,
+          "pattern": "^COS-[A-Z0-9]{6,32}$"
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "planId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "careerTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "projectTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "difficultyLevel": {
+          "type": "string",
+          "enum": ["Beginner", "Intermediate", "Advanced"]
+        },
+        "submissionVersion": {
+          "type": "integer"
+        },
+        "overallScore": {
+          "type": "integer"
+        },
+        "assessmentScores": {
+          "type": "object",
+          "description": "Individual rubric scores (0-100) for requirementCompletion, codeOrganization, codeReadability, relevantConcepts, problemSolvingApproach, and automatedVerification."
+        },
+        "executiveSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "personalizedCareerAlignment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "strengths": {
+          "type": "array"
+        },
+        "weaknesses": {
+          "type": "array"
+        },
+        "missingRequirements": {
+          "type": "array"
+        },
+        "areasRequiringImprovement": {
+          "type": "array"
+        },
+        "suggestionsForImprovement": {
+          "type": "array"
+        },
+        "recommendedTopicsToRevise": {
+          "type": "array"
+        },
+        "automatedChecks": {
+          "type": "array"
+        },
+        "sourceInspection": {
+          "type": "object"
+        },
+        "evaluatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "studentId",
+        "submissionId",
+        "projectId",
+        "planId",
+        "careerTitle",
+        "projectTitle",
+        "difficultyLevel",
+        "submissionVersion",
+        "overallScore",
+        "assessmentScores",
+        "executiveSummary",
+        "personalizedCareerAlignment",
+        "strengths",
+        "weaknesses",
+        "missingRequirements",
+        "areasRequiringImprovement",
+        "suggestionsForImprovement",
+        "recommendedTopicsToRevise",
+        "automatedChecks",
+        "sourceInspection",
+        "evaluatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentProfile" },
+      "description": "Student profile document keyed by unique application-generated Student ID."
+    },
+    "/students/{studentId}/careerSuggestions/{suggestionSetId}": {
+      "schema": { "$ref": "#/entities/CareerSuggestionSet" },
+      "description": "Gemini-generated personalized career suggestions for the student."
+    },
+    "/students/{studentId}/careerPlans/{planId}": {
+      "schema": { "$ref": "#/entities/CareerPlan" },
+      "description": "Selected career roadmap plan for the student."
+    },
+    "/students/{studentId}/careerPlans/{planId}/roadmapSkills/{skillId}": {
+      "schema": { "$ref": "#/entities/RoadmapSkill" },
+      "description": "Individual prioritized skill and checklist items within a career plan."
+    },
+    "/students/{studentId}/careerPlans/{planId}/skillResources/{skillId}": {
+      "schema": { "$ref": "#/entities/SkillResourceCache" },
+      "description": "Cached search-grounded free learning resources for a roadmap skill."
+    },
+    "/students/{studentId}/projectSuggestions/{planId}": {
+      "schema": { "$ref": "#/entities/ProjectSuggestionSet" },
+      "description": "Cached 3-level AI project suggestions (Beginner, Intermediate, Advanced) for a student's career plan."
+    },
+    "/students/{studentId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/StudentProjectWorkspace" },
+      "description": "Active student project workspace storing started status, editable details, progress, GitHub URL, and project files."
+    },
+    "/students/{studentId}/projectSubmissions/{submissionId}": {
+      "schema": { "$ref": "#/entities/ProjectSubmissionRecord" },
+      "description": "Immutable submission history records associated with a student profile and project."
+    },
+    "/students/{studentId}/projectEvaluations/{evaluationId}": {
+      "schema": { "$ref": "#/entities/ProjectEvaluationReport" },
+      "description": "Immutable AI evaluation reports and automated check outcomes linked to student project submissions."
+    }
+  }
+}

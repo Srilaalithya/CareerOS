@@ -1,0 +1,555 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny all access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Shared Hardened Primitives ─────────────────────────────────────────
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStudentId(id) {
+      return id is string && id.size() >= 10 && id.size() <= 64 && id.matches('^COS-[A-Z0-9]{6,32}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidStringList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 60));
+    }
+
+    function isValidStringArray(arr, maxItems, maxItemLen) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= maxItemLen));
+    }
+
+    // ── Validation Blueprints ──────────────────────────────────────────────
+    function isValidStudentProfile(data, studentId) {
+      return data.keys().hasAll([
+        'studentId', 'name', 'yearOfStudy', 'branch', 'skillLevel',
+        'currentSkills', 'areasOfInterest', 'careerInterests',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'name', 'yearOfStudy', 'branch', 'skillLevel',
+        'currentSkills', 'areasOfInterest', 'careerInterests',
+        'activePlanId', 'createdAt', 'updatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && isNonEmptyString(data.name, 100)
+      && data.yearOfStudy in ['1st Year', '2nd Year', '3rd Year', '4th Year', 'Graduate']
+      && isNonEmptyString(data.branch, 100)
+      && data.skillLevel in ['Beginner', 'Intermediate', 'Advanced']
+      && isValidStringList(data.currentSkills, 30)
+      && isValidStringList(data.areasOfInterest, 20)
+      && isValidStringList(data.careerInterests, 20)
+      && (!('activePlanId' in data) || isValidId(data.activePlanId))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCareerSuggestionSet(data, studentId) {
+      return data.keys().hasAll(['studentId', 'profileFingerprint', 'suggestions', 'createdAt', 'updatedAt'])
+      && data.keys().hasOnly(['studentId', 'profileFingerprint', 'suggestions', 'createdAt', 'updatedAt'])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && isNonEmptyString(data.profileFingerprint, 160)
+      && data.suggestions is list
+      && data.suggestions.size() >= 1
+      && data.suggestions.size() <= 8
+      && data.suggestions[0] is map
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidCareerPlan(data, studentId) {
+      return data.keys().hasAll([
+        'studentId', 'careerId', 'careerTitle', 'jobDescription', 'summary',
+        'totalSkillsCount', 'completedSkillsCount',
+        'architectureVersion', 'evaluationModuleReady',
+        'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'careerId', 'careerTitle', 'jobDescription', 'summary',
+        'totalSkillsCount', 'completedSkillsCount',
+        'architectureVersion', 'evaluationModuleReady',
+        'createdAt', 'updatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && isValidId(data.careerId)
+      && isNonEmptyString(data.careerTitle, 140)
+      && isNonEmptyString(data.jobDescription, 2000)
+      && isNonEmptyString(data.summary, 2000)
+      && data.totalSkillsCount is int && data.totalSkillsCount >= 0 && data.totalSkillsCount <= 30
+      && data.completedSkillsCount is int && data.completedSkillsCount >= 0 && data.completedSkillsCount <= 30
+      && isNonEmptyString(data.architectureVersion, 20)
+      && data.evaluationModuleReady is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidRoadmapSkill(data, studentId, planId) {
+      return data.keys().hasAll([
+        'studentId', 'planId', 'name', 'phase', 'priorityOrder', 'category',
+        'whyItMatters', 'learningOpportunity', 'estimatedHours',
+        'checklist', 'notes', 'isCompleted', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'planId', 'name', 'phase', 'priorityOrder', 'category',
+        'whyItMatters', 'learningOpportunity', 'estimatedHours',
+        'checklist', 'notes', 'isCompleted', 'futureEvaluationSlot',
+        'createdAt', 'updatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && data.planId == planId
+      && isNonEmptyString(data.name, 120)
+      && data.phase in ['Foundations', 'Core Stack', 'Internship Readiness']
+      && data.priorityOrder is int && data.priorityOrder >= 1 && data.priorityOrder <= 50
+      && data.category in ['existing', 'required']
+      && isNonEmptyString(data.whyItMatters, 1000)
+      && isNonEmptyString(data.learningOpportunity, 1000)
+      && data.estimatedHours is int && data.estimatedHours >= 1 && data.estimatedHours <= 500
+      && data.checklist is list && data.checklist.size() <= 10
+      && (data.checklist.size() == 0 || data.checklist[0] is map)
+      && data.notes is string && data.notes.size() <= 4000
+      && data.isCompleted is bool
+      && (!('futureEvaluationSlot' in data) || data.futureEvaluationSlot is map)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSkillResourceCache(data, studentId, planId, skillId) {
+      return data.keys().hasAll([
+        'studentId', 'planId', 'skillId', 'skillName', 'studySummary',
+        'resources', 'groundingSources', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'planId', 'skillId', 'skillName', 'studySummary',
+        'resources', 'groundingSources', 'createdAt', 'updatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && data.planId == planId
+      && data.skillId == skillId
+      && isNonEmptyString(data.skillName, 120)
+      && isNonEmptyString(data.studySummary, 4000)
+      && data.resources is list && data.resources.size() <= 15
+      && (data.resources.size() == 0 || data.resources[0] is map)
+      && data.groundingSources is list && data.groundingSources.size() <= 15
+      && (data.groundingSources.size() == 0 || data.groundingSources[0] is map)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectSuggestionSet(data, studentId, planId) {
+      return data.keys().hasAll([
+        'studentId', 'planId', 'careerTitle', 'projects', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'planId', 'careerTitle', 'projects', 'createdAt', 'updatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && data.planId == planId
+      && isValidId(data.planId)
+      && isNonEmptyString(data.careerTitle, 140)
+      && data.projects is list
+      && data.projects.size() >= 1
+      && data.projects.size() <= 5
+      && data.projects[0] is map
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidStudentProjectWorkspace(data, studentId) {
+      return data.keys().hasAll([
+        'studentId', 'planId', 'careerTitle', 'title', 'problemStatement',
+        'description', 'difficultyLevel', 'skillsRequired', 'technologies',
+        'functionalRequirements', 'expectedOutcome', 'evaluationCriteria',
+        'status', 'progressPercent', 'progressNotes', 'completedRequirements',
+        'githubRepoUrl', 'liveDemoUrl', 'uploadedFiles', 'submissionCount',
+        'startedAt', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'planId', 'careerTitle', 'title', 'problemStatement',
+        'description', 'difficultyLevel', 'skillsRequired', 'technologies',
+        'functionalRequirements', 'expectedOutcome', 'evaluationCriteria',
+        'status', 'progressPercent', 'progressNotes', 'completedRequirements',
+        'githubRepoUrl', 'liveDemoUrl', 'uploadedFiles', 'submissionCount',
+        'startedAt', 'lastSubmittedAt', 'createdAt', 'updatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && isValidId(data.planId)
+      && isNonEmptyString(data.careerTitle, 140)
+      && isNonEmptyString(data.title, 160)
+      && isNonEmptyString(data.problemStatement, 2000)
+      && isNonEmptyString(data.description, 3000)
+      && data.difficultyLevel in ['Beginner', 'Intermediate', 'Advanced']
+      && isValidStringArray(data.skillsRequired, 12, 100)
+      && isValidStringArray(data.technologies, 12, 100)
+      && isValidStringArray(data.functionalRequirements, 15, 320)
+      && isNonEmptyString(data.expectedOutcome, 1500)
+      && isValidStringArray(data.evaluationCriteria, 15, 320)
+      && data.status in ['not_started', 'in_progress', 'submitted']
+      && data.progressPercent is int && data.progressPercent >= 0 && data.progressPercent <= 100
+      && data.progressNotes is string && data.progressNotes.size() <= 4000
+      && isValidStringArray(data.completedRequirements, 20, 320)
+      && data.githubRepoUrl is string && data.githubRepoUrl.size() <= 500
+      && data.liveDemoUrl is string && data.liveDemoUrl.size() <= 500
+      && data.uploadedFiles is list && data.uploadedFiles.size() <= 5
+      && (data.uploadedFiles.size() == 0 || data.uploadedFiles[0] is map)
+      && data.submissionCount is int && data.submissionCount >= 0 && data.submissionCount <= 200
+      && data.startedAt is timestamp
+      && (!('lastSubmittedAt' in data) || data.lastSubmittedAt is timestamp)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectSubmissionRecord(data, studentId) {
+      return data.keys().hasAll([
+        'studentId', 'projectId', 'planId', 'careerTitle', 'projectTitle',
+        'difficultyLevel', 'version', 'githubRepoUrl', 'liveDemoUrl',
+        'progressNotes', 'progressPercent', 'completedRequirements',
+        'uploadedFiles', 'status', 'submittedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'projectId', 'planId', 'careerTitle', 'projectTitle',
+        'difficultyLevel', 'version', 'githubRepoUrl', 'liveDemoUrl',
+        'progressNotes', 'progressPercent', 'completedRequirements',
+        'uploadedFiles', 'status', 'submittedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && isValidId(data.projectId)
+      && isValidId(data.planId)
+      && isNonEmptyString(data.careerTitle, 140)
+      && isNonEmptyString(data.projectTitle, 160)
+      && data.difficultyLevel in ['Beginner', 'Intermediate', 'Advanced']
+      && data.version is int && data.version >= 1 && data.version <= 200
+      && data.githubRepoUrl is string && data.githubRepoUrl.size() <= 500
+      && data.liveDemoUrl is string && data.liveDemoUrl.size() <= 500
+      && data.progressNotes is string && data.progressNotes.size() <= 4000
+      && data.progressPercent is int && data.progressPercent >= 0 && data.progressPercent <= 100
+      && isValidStringArray(data.completedRequirements, 20, 320)
+      && data.uploadedFiles is list && data.uploadedFiles.size() <= 5
+      && (data.uploadedFiles.size() == 0 || data.uploadedFiles[0] is map)
+      && data.status == 'submitted'
+      && data.submittedAt is timestamp;
+    }
+
+    function isValidProjectEvaluationReport(data, studentId) {
+      return data.keys().hasAll([
+        'studentId', 'submissionId', 'projectId', 'planId', 'careerTitle',
+        'projectTitle', 'difficultyLevel', 'submissionVersion', 'overallScore',
+        'assessmentScores', 'executiveSummary', 'personalizedCareerAlignment',
+        'strengths', 'weaknesses', 'missingRequirements',
+        'areasRequiringImprovement', 'suggestionsForImprovement',
+        'recommendedTopicsToRevise', 'automatedChecks', 'sourceInspection',
+        'evaluatedAt'
+      ])
+      && data.keys().hasOnly([
+        'studentId', 'submissionId', 'projectId', 'planId', 'careerTitle',
+        'projectTitle', 'difficultyLevel', 'submissionVersion', 'overallScore',
+        'assessmentScores', 'executiveSummary', 'personalizedCareerAlignment',
+        'strengths', 'weaknesses', 'missingRequirements',
+        'areasRequiringImprovement', 'suggestionsForImprovement',
+        'recommendedTopicsToRevise', 'automatedChecks', 'sourceInspection',
+        'evaluatedAt'
+      ])
+      && data.studentId == studentId
+      && isValidStudentId(data.studentId)
+      && isValidId(data.submissionId)
+      && isValidId(data.projectId)
+      && isValidId(data.planId)
+      && isNonEmptyString(data.careerTitle, 140)
+      && isNonEmptyString(data.projectTitle, 160)
+      && data.difficultyLevel in ['Beginner', 'Intermediate', 'Advanced']
+      && data.submissionVersion is int && data.submissionVersion >= 1 && data.submissionVersion <= 200
+      && data.overallScore is int && data.overallScore >= 0 && data.overallScore <= 100
+      && data.assessmentScores is map
+      && isNonEmptyString(data.executiveSummary, 2000)
+      && isNonEmptyString(data.personalizedCareerAlignment, 2000)
+      && isValidStringArray(data.strengths, 10, 320)
+      && isValidStringArray(data.weaknesses, 10, 320)
+      && isValidStringArray(data.missingRequirements, 15, 320)
+      && isValidStringArray(data.areasRequiringImprovement, 10, 320)
+      && isValidStringArray(data.suggestionsForImprovement, 12, 360)
+      && data.recommendedTopicsToRevise is list && data.recommendedTopicsToRevise.size() <= 10
+      && (data.recommendedTopicsToRevise.size() == 0 || data.recommendedTopicsToRevise[0] is map)
+      && data.automatedChecks is list && data.automatedChecks.size() <= 10
+      && (data.automatedChecks.size() == 0 || data.automatedChecks[0] is map)
+      && data.sourceInspection is map
+      && data.evaluatedAt is timestamp;
+    }
+
+    // ── Master Gates ───────────────────────────────────────────────────────
+    function hasValidStudentParent(studentId) {
+      return exists(/databases/$(database)/documents/students/$(studentId))
+        && get(/databases/$(database)/documents/students/$(studentId)).data.studentId == studentId;
+    }
+
+    function hasValidPlanParent(studentId, planId) {
+      return exists(/databases/$(database)/documents/students/$(studentId)/careerPlans/$(planId))
+        && get(/databases/$(database)/documents/students/$(studentId)/careerPlans/$(planId)).data.studentId == studentId;
+    }
+
+    // ── Collection Rules (Capability-Keyed by Unique Student ID) ───────────
+    match /students/{studentId} {
+      // Never allow listing/enumerating all student records
+      allow list: if false;
+      allow get: if isValidStudentId(studentId);
+      allow create: if isValidStudentId(studentId)
+        && isValidStudentProfile(incoming(), studentId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidStudentId(studentId)
+        && isValidStudentProfile(incoming(), studentId)
+        && incoming().studentId == existing().studentId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'yearOfStudy', 'branch', 'skillLevel',
+            'currentSkills', 'areasOfInterest', 'careerInterests', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'activePlanId', 'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'yearOfStudy', 'branch', 'skillLevel',
+            'currentSkills', 'areasOfInterest', 'careerInterests',
+            'activePlanId', 'updatedAt'
+          ])
+        );
+      allow delete: if false;
+
+      match /careerSuggestions/{suggestionSetId} {
+        allow get: if isValidStudentId(studentId) && isValidId(suggestionSetId);
+        allow list: if isValidStudentId(studentId) && existing().studentId == studentId;
+        allow create: if isValidStudentId(studentId)
+          && isValidId(suggestionSetId)
+          && isValidCareerSuggestionSet(incoming(), studentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidStudentParent(studentId);
+        allow update: if isValidStudentId(studentId)
+          && isValidId(suggestionSetId)
+          && isValidCareerSuggestionSet(incoming(), studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'profileFingerprint', 'suggestions', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /careerPlans/{planId} {
+        allow get: if isValidStudentId(studentId) && isValidId(planId);
+        allow list: if isValidStudentId(studentId) && existing().studentId == studentId;
+        allow create: if isValidStudentId(studentId)
+          && isValidId(planId)
+          && isValidCareerPlan(incoming(), studentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidStudentParent(studentId);
+        allow update: if isValidStudentId(studentId)
+          && isValidId(planId)
+          && isValidCareerPlan(incoming(), studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().careerId == existing().careerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'completedSkillsCount', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'careerTitle', 'jobDescription', 'summary',
+              'totalSkillsCount', 'completedSkillsCount', 'updatedAt'
+            ])
+          );
+        allow delete: if false;
+
+        match /roadmapSkills/{skillId} {
+          allow get: if isValidStudentId(studentId) && isValidId(planId) && isValidId(skillId);
+          allow list: if isValidStudentId(studentId) && existing().studentId == studentId && existing().planId == planId;
+          allow create: if isValidStudentId(studentId)
+            && isValidId(planId)
+            && isValidId(skillId)
+            && isValidRoadmapSkill(incoming(), studentId, planId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && hasValidPlanParent(studentId, planId);
+          allow update: if isValidStudentId(studentId)
+            && isValidId(planId)
+            && isValidId(skillId)
+            && isValidRoadmapSkill(incoming(), studentId, planId)
+            && incoming().studentId == existing().studentId
+            && incoming().planId == existing().planId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'checklist', 'isCompleted', 'updatedAt'
+              ])
+              || incoming().diff(existing()).affectedKeys().hasOnly([
+                'notes', 'updatedAt'
+              ])
+              || incoming().diff(existing()).affectedKeys().hasOnly([
+                'checklist', 'isCompleted', 'notes', 'updatedAt'
+              ])
+            );
+          allow delete: if false;
+        }
+
+        match /skillResources/{skillId} {
+          allow get: if isValidStudentId(studentId) && isValidId(planId) && isValidId(skillId);
+          allow list: if isValidStudentId(studentId) && existing().studentId == studentId && existing().planId == planId;
+          allow create: if isValidStudentId(studentId)
+            && isValidId(planId)
+            && isValidId(skillId)
+            && isValidSkillResourceCache(incoming(), studentId, planId, skillId)
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && hasValidPlanParent(studentId, planId);
+          allow update: if isValidStudentId(studentId)
+            && isValidId(planId)
+            && isValidId(skillId)
+            && isValidSkillResourceCache(incoming(), studentId, planId, skillId)
+            && incoming().studentId == existing().studentId
+            && incoming().planId == existing().planId
+            && incoming().skillId == existing().skillId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'skillName', 'studySummary', 'resources', 'groundingSources', 'updatedAt'
+            ]);
+          allow delete: if false;
+        }
+      }
+
+      match /projectSuggestions/{planId} {
+        allow get: if isValidStudentId(studentId) && isValidId(planId);
+        allow list: if isValidStudentId(studentId) && existing().studentId == studentId;
+        allow create: if isValidStudentId(studentId)
+          && isValidId(planId)
+          && isValidProjectSuggestionSet(incoming(), studentId, planId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidStudentParent(studentId)
+          && hasValidPlanParent(studentId, planId);
+        allow update: if isValidStudentId(studentId)
+          && isValidId(planId)
+          && isValidProjectSuggestionSet(incoming(), studentId, planId)
+          && incoming().studentId == existing().studentId
+          && incoming().planId == existing().planId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'careerTitle', 'projects', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /projects/{projectId} {
+        allow get: if isValidStudentId(studentId) && isValidId(projectId);
+        allow list: if isValidStudentId(studentId) && existing().studentId == studentId;
+        allow create: if isValidStudentId(studentId)
+          && isValidId(projectId)
+          && isValidStudentProjectWorkspace(incoming(), studentId)
+          && incoming().startedAt == request.time
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (
+            incoming().submissionCount == 0
+            || (
+              incoming().status == 'submitted'
+              && incoming().submissionCount == 1
+              && incoming().lastSubmittedAt == request.time
+            )
+          )
+          && hasValidStudentParent(studentId)
+          && hasValidPlanParent(studentId, incoming().planId);
+        allow update: if isValidStudentId(studentId)
+          && isValidId(projectId)
+          && isValidStudentProjectWorkspace(incoming(), studentId)
+          && incoming().studentId == existing().studentId
+          && incoming().planId == existing().planId
+          && incoming().difficultyLevel == existing().difficultyLevel
+          && incoming().startedAt == existing().startedAt
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'title', 'problemStatement', 'description', 'skillsRequired',
+                'technologies', 'functionalRequirements', 'expectedOutcome',
+                'evaluationCriteria', 'status', 'progressPercent', 'progressNotes',
+                'completedRequirements', 'githubRepoUrl', 'liveDemoUrl',
+                'uploadedFiles', 'updatedAt'
+              ])
+              && incoming().submissionCount == existing().submissionCount
+            )
+            || (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'title', 'problemStatement', 'description', 'skillsRequired',
+                'technologies', 'functionalRequirements', 'expectedOutcome',
+                'evaluationCriteria', 'status', 'progressPercent', 'progressNotes',
+                'completedRequirements', 'githubRepoUrl', 'liveDemoUrl',
+                'uploadedFiles', 'submissionCount', 'lastSubmittedAt', 'updatedAt'
+              ])
+              && incoming().status == 'submitted'
+              && incoming().submissionCount == existing().submissionCount + 1
+              && incoming().lastSubmittedAt == request.time
+            )
+          );
+        allow delete: if false;
+      }
+
+      match /projectSubmissions/{submissionId} {
+        allow get: if isValidStudentId(studentId) && isValidId(submissionId);
+        allow list: if isValidStudentId(studentId) && existing().studentId == studentId;
+        allow create: if isValidStudentId(studentId)
+          && isValidId(submissionId)
+          && isValidProjectSubmissionRecord(incoming(), studentId)
+          && incoming().submittedAt == request.time
+          && hasValidStudentParent(studentId)
+          && existsAfter(/databases/$(database)/documents/students/$(studentId)/projects/$(incoming().projectId));
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /projectEvaluations/{evaluationId} {
+        allow get: if isValidStudentId(studentId) && isValidId(evaluationId);
+        allow list: if isValidStudentId(studentId) && existing().studentId == studentId;
+        allow create: if isValidStudentId(studentId)
+          && isValidId(evaluationId)
+          && isValidProjectEvaluationReport(incoming(), studentId)
+          && incoming().evaluatedAt == request.time
+          && hasValidStudentParent(studentId)
+          && exists(/databases/$(database)/documents/students/$(studentId)/projects/$(incoming().projectId))
+          && exists(/databases/$(database)/documents/students/$(studentId)/projectSubmissions/$(incoming().submissionId));
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+  }
+}

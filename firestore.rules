@@ -382,6 +382,12 @@ service cloud.firestore {
               'completedSkillsCount', 'updatedAt'
             ])
             || incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalSkillsCount', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalSkillsCount', 'completedSkillsCount', 'updatedAt'
+            ])
+            || incoming().diff(existing()).affectedKeys().hasOnly([
               'careerTitle', 'jobDescription', 'summary',
               'totalSkillsCount', 'completedSkillsCount', 'updatedAt'
             ])

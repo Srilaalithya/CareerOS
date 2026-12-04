@@ -18,13 +18,16 @@ import type {
   CareerSuggestionSet,
   GroundingSource,
   LearningResource,
+  ProjectDifficulty,
   ProjectEvaluationPayload,
   ProjectEvaluationReport,
   ProjectSubmissionRecord,
   ProjectSuggestion,
   ProjectSuggestionSet,
   ProjectWorkStatus,
+  RoadmapPhase,
   RoadmapSkill,
+  SkillCategory,
   SkillChecklistItem,
   SkillLevel,
   SkillResourceCache,
@@ -324,9 +327,9 @@ export async function createCareerPlanWithSkills(
     await setDoc(doc(db, 'students', studentId, 'careerPlans', planId), {
       studentId,
       careerId: sanitizeId(career?.id || 'career'),
-      careerTitle: String(career?.title || 'Career Path').slice(0, 140),
-      jobDescription: String(career?.jobDescription || '').slice(0, 2000),
-      summary: String(summary || career?.fitSummary || '').slice(0, 2000),
+      careerTitle: String(career?.title || 'Career Path').trim().slice(0, 140) || 'Career Path',
+      jobDescription: String(career?.jobDescription || '').trim().slice(0, 2000) || 'Practical career pathway and role overview.',
+      summary: String(summary || career?.fitSummary || '').trim().slice(0, 2000) || 'Personalized priority-ordered skill roadmap.',
       totalSkillsCount: trimmedSkills.length,
       completedSkillsCount: 0,
       architectureVersion: '1.0',
@@ -341,8 +344,19 @@ export async function createCareerPlanWithSkills(
   try {
     const batch = writeBatch(db);
     trimmedSkills.forEach((skill, idx) => {
-      const skillName = String(skill?.name || `Skill ${idx + 1}`);
+      const skillName = String(skill?.name || `Skill ${idx + 1}`).trim().slice(0, 120) || `Skill ${idx + 1}`;
       const skillId = sanitizeId(`${idx + 1}-${skill?.id || skillName}`);
+      const phase: RoadmapPhase =
+        skill?.phase === 'Foundations' ||
+        skill?.phase === 'Core Stack' ||
+        skill?.phase === 'Internship Readiness'
+          ? skill.phase
+          : idx < 3
+            ? 'Foundations'
+            : idx < 6
+              ? 'Core Stack'
+              : 'Internship Readiness';
+      const category: SkillCategory = skill?.category === 'existing' ? 'existing' : 'required';
       const skillRef = doc(
         db,
         'students',
@@ -355,12 +369,12 @@ export async function createCareerPlanWithSkills(
       batch.set(skillRef, {
         studentId,
         planId,
-        name: skillName.slice(0, 120),
-        phase: skill.phase,
+        name: skillName,
+        phase,
         priorityOrder: idx + 1,
-        category: skill.category,
-        whyItMatters: String(skill?.whyItMatters || '').slice(0, 1000),
-        learningOpportunity: String(skill?.learningOpportunity || '').slice(0, 1000),
+        category,
+        whyItMatters: String(skill?.whyItMatters || '').trim().slice(0, 1000) || `Core skill for advancing toward ${String(career?.title || 'your target role')}.`,
+        learningOpportunity: String(skill?.learningOpportunity || '').trim().slice(0, 1000) || `Build a hands-on mini-project practicing ${skillName.slice(0, 80)}.`,
         estimatedHours: Math.max(1, Math.min(500, Math.round(Number(skill?.estimatedHours) || 12))),
         checklist: (Array.isArray(skill?.checklist) ? skill.checklist : []).slice(0, 10),
         notes: String(skill?.notes || '').slice(0, 4000),
@@ -381,6 +395,103 @@ export async function createCareerPlanWithSkills(
 
   await setStudentActivePlan(studentId, planId);
   return planId;
+}
+
+export async function addCustomRoadmapSkill(
+  studentId: string,
+  planId: string,
+  existingSkills: RoadmapSkill[],
+  input: {
+    name: string;
+    phase: RoadmapPhase;
+    category: SkillCategory;
+    estimatedHours: number;
+    whyItMatters: string;
+    learningOpportunity: string;
+    checklistLabels: string[];
+  }
+): Promise<string> {
+  if (existingSkills.length >= 30) {
+    throw new Error('This career roadmap has reached the maximum of 30 skills.');
+  }
+  const safePlanId = sanitizeId(planId);
+  const safeName = input.name.trim().slice(0, 120);
+  if (!safeName) {
+    throw new Error('Please provide a skill name.');
+  }
+
+  const nextPriority =
+    existingSkills.reduce((max, s) => Math.max(max, Number(s.priorityOrder) || 0), 0) + 1;
+  const skillId = sanitizeId(`custom-${nextPriority}-${safeName}-${Date.now()}`).slice(0, 110);
+  const skillPath = `students/${studentId}/careerPlans/${safePlanId}/roadmapSkills/${skillId}`;
+
+  const cleanChecklist: SkillChecklistItem[] = sanitizeStringArray(input.checklistLabels, 10, 220).map(
+    (label, idx) => ({
+      id: `custom-${Date.now()}-${idx + 1}`,
+      label,
+      completed: false,
+    })
+  );
+  if (cleanChecklist.length === 0) {
+    cleanChecklist.push({
+      id: `custom-${Date.now()}-1`,
+      label: `Study fundamentals and build a practical mini-exercise for ${safeName.slice(0, 80)}`,
+      completed: false,
+    });
+  }
+
+  const phase: RoadmapPhase =
+    input.phase === 'Foundations' ||
+    input.phase === 'Core Stack' ||
+    input.phase === 'Internship Readiness'
+      ? input.phase
+      : 'Core Stack';
+  const category: SkillCategory = input.category === 'existing' ? 'existing' : 'required';
+
+  try {
+    await setDoc(
+      doc(db, 'students', studentId, 'careerPlans', safePlanId, 'roadmapSkills', skillId),
+      {
+        studentId,
+        planId: safePlanId,
+        name: safeName,
+        phase,
+        priorityOrder: Math.max(1, Math.min(50, nextPriority)),
+        category,
+        whyItMatters:
+          input.whyItMatters.trim().slice(0, 1000) ||
+          `Custom milestone added to strengthen ${safeName} for your target career.`,
+        learningOpportunity:
+          input.learningOpportunity.trim().slice(0, 1000) ||
+          `Build and document a hands-on exercise applying ${safeName}.`,
+        estimatedHours: Math.max(1, Math.min(500, Math.round(Number(input.estimatedHours) || 10))),
+        checklist: cleanChecklist,
+        notes: '',
+        isCompleted: false,
+        futureEvaluationSlot: {
+          projectPromptTitle: `${safeName.slice(0, 80)} Practical Build`,
+          readinessCriteria: `Demonstrate working understanding of ${safeName.slice(0, 80)}.`,
+          evaluationStatus: 'not_started',
+        },
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, skillPath, studentId);
+  }
+
+  const planPath = `students/${studentId}/careerPlans/${safePlanId}`;
+  try {
+    await updateDoc(doc(db, 'students', studentId, 'careerPlans', safePlanId), {
+      totalSkillsCount: Math.min(30, existingSkills.length + 1),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, planPath, studentId);
+  }
+
+  return skillId;
 }
 
 export function subscribeRoadmapSkills(
@@ -512,8 +623,10 @@ export async function saveSkillResources(
     const existingSnap = await getDoc(docRef);
     actuallyExists = existingSnap.exists();
 
-    const safeName = String(skillName || 'Skill').slice(0, 120);
-    const safeSummary = String(data?.studySummary || '').slice(0, 4000);
+    const safeName = String(skillName || 'Skill').trim().slice(0, 120) || 'Skill';
+    const safeSummary =
+      String(data?.studySummary || '').trim().slice(0, 4000) ||
+      `Curated free learning resources and study guide for ${safeName}.`;
     const safeResources = (Array.isArray(data?.resources) ? data.resources : []).slice(0, 15);
     const safeSources = (Array.isArray(data?.groundingSources) ? data.groundingSources : []).slice(0, 15);
 
@@ -713,21 +826,107 @@ export async function startProjectWorkspace(
     await setDoc(docRef, {
       studentId,
       planId: safePlanId,
-      careerTitle: String(careerTitle || 'Career Path').slice(0, 140),
-      title: String(suggestion.title || 'Student Project').slice(0, 160),
-      problemStatement: String(suggestion.problemStatement || 'Define and solve the project goal.').slice(0, 2000),
-      description: String(suggestion.description || 'Build and document the project deliverable.').slice(0, 3000),
+      careerTitle: String(careerTitle || 'Career Path').trim().slice(0, 140) || 'Career Path',
+      title: String(suggestion.title || 'Student Project').trim().slice(0, 160) || 'Student Project',
+      problemStatement:
+        String(suggestion.problemStatement || '').trim().slice(0, 2000) ||
+        'Define and solve the project goal.',
+      description:
+        String(suggestion.description || '').trim().slice(0, 3000) ||
+        'Build and document the project deliverable.',
       difficultyLevel: suggestion.difficultyLevel,
       skillsRequired: sanitizeStringArray(suggestion.skillsRequired, 12, 100),
       technologies: sanitizeStringArray(suggestion.technologies, 12, 100),
       functionalRequirements: sanitizeStringArray(suggestion.functionalRequirements, 15, 320),
-      expectedOutcome: String(suggestion.expectedOutcome || 'Working portfolio-ready application.').slice(0, 1500),
+      expectedOutcome:
+        String(suggestion.expectedOutcome || '').trim().slice(0, 1500) ||
+        'Working portfolio-ready application.',
       evaluationCriteria: sanitizeStringArray(suggestion.evaluationCriteria, 15, 320),
       status: 'in_progress' as ProjectWorkStatus,
       progressPercent: 0,
       progressNotes: '',
       completedRequirements: [],
       githubRepoUrl: '',
+      liveDemoUrl: '',
+      uploadedFiles: [],
+      submissionCount: 0,
+      startedAt: serverTimestamp(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return projectId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path, studentId);
+  }
+}
+
+export async function startCustomProjectWorkspace(
+  studentId: string,
+  planId: string,
+  careerTitle: string,
+  input: {
+    title: string;
+    problemStatement: string;
+    description: string;
+    difficultyLevel: ProjectDifficulty;
+    skillsRequired: string[];
+    technologies: string[];
+    functionalRequirements: string[];
+    expectedOutcome: string;
+    evaluationCriteria: string[];
+    githubRepoUrl?: string;
+  }
+): Promise<string> {
+  const safePlanId = sanitizeId(planId);
+  const safeTitle = input.title.trim().slice(0, 160);
+  if (!safeTitle) {
+    throw new Error('Project title is required.');
+  }
+  const projectId = sanitizeId(`custom-${safePlanId}-${safeTitle}-${Date.now()}`).slice(0, 120);
+  const path = `students/${studentId}/projects/${projectId}`;
+  const docRef = doc(db, 'students', studentId, 'projects', projectId);
+
+  const safeDifficulty: ProjectDifficulty =
+    input.difficultyLevel === 'Beginner' ||
+    input.difficultyLevel === 'Intermediate' ||
+    input.difficultyLevel === 'Advanced'
+      ? input.difficultyLevel
+      : 'Intermediate';
+
+  const safeReqs = sanitizeStringArray(input.functionalRequirements, 15, 320);
+  const safeCriteria = sanitizeStringArray(input.evaluationCriteria, 15, 320);
+
+  try {
+    await setDoc(docRef, {
+      studentId,
+      planId: safePlanId,
+      careerTitle: String(careerTitle || 'Career Path').trim().slice(0, 140) || 'Career Path',
+      title: safeTitle,
+      problemStatement:
+        input.problemStatement.trim().slice(0, 2000) ||
+        `Design and implement ${safeTitle} to solve a practical engineering workflow.`,
+      description:
+        input.description.trim().slice(0, 3000) ||
+        `Custom portfolio project aligned with ${careerTitle}.`,
+      difficultyLevel: safeDifficulty,
+      skillsRequired: sanitizeStringArray(input.skillsRequired, 12, 100),
+      technologies: sanitizeStringArray(input.technologies, 12, 100),
+      functionalRequirements:
+        safeReqs.length > 0
+          ? safeReqs
+          : ['Core end-to-end feature flow', 'Input validation & error handling', 'README & setup documentation'],
+      expectedOutcome:
+        input.expectedOutcome.trim().slice(0, 1500) ||
+        `Tested, documented ${safeTitle} repository ready for portfolio review.`,
+      evaluationCriteria:
+        safeCriteria.length > 0
+          ? safeCriteria
+          : ['Functional requirements completed', 'Clean code structure & readability', 'Documentation quality'],
+      status: 'in_progress' as ProjectWorkStatus,
+      progressPercent: 0,
+      progressNotes: '',
+      completedRequirements: [],
+      githubRepoUrl: String(input.githubRepoUrl || '').trim().slice(0, 500),
       liveDemoUrl: '',
       uploadedFiles: [],
       submissionCount: 0,

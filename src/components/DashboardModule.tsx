@@ -7,6 +7,8 @@ import {
   Check,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
+  Compass,
   Copy,
   FolderGit2,
   GraduationCap,
@@ -23,6 +25,22 @@ import type {
   StudentProfile,
   StudentProjectWorkspace,
 } from '../types/career';
+import { copyTextToClipboard } from '../utils/formatters';
+
+const WEEKLY_HOURS_KEY = 'careeros_weekly_study_hours';
+
+function readWeeklyHours(): number {
+  try {
+    const raw = window.localStorage.getItem(WEEKLY_HOURS_KEY);
+    const num = Number(raw);
+    if (Number.isFinite(num) && num >= 1 && num <= 60) {
+      return num;
+    }
+  } catch {
+    // Ignore localStorage unavailability
+  }
+  return 10;
+}
 
 interface DashboardModuleProps {
   profile: StudentProfile;
@@ -52,14 +70,22 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
   onOpenSkillStudio,
 }) => {
   const [copiedId, setCopiedId] = useState(false);
+  const [weeklyStudyHours, setWeeklyStudyHours] = useState<number>(readWeeklyHours);
+
+  const handleChangeWeeklyHours = (hours: number) => {
+    setWeeklyStudyHours(hours);
+    try {
+      window.localStorage.setItem(WEEKLY_HOURS_KEY, String(hours));
+    } catch {
+      // Ignore localStorage unavailability
+    }
+  };
 
   const handleCopyId = async () => {
-    try {
-      await navigator.clipboard.writeText(profile.studentId);
+    const ok = await copyTextToClipboard(profile.studentId);
+    if (ok) {
       setCopiedId(true);
       window.setTimeout(() => setCopiedId(false), 2000);
-    } catch {
-      // Ignore clipboard unavailability
     }
   };
 
@@ -186,6 +212,84 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
     };
   }, [activePlan, skillMetrics.skillPercent, projectMetrics.projectPercent, evaluations]);
 
+  const remainingHours = Math.max(0, skillMetrics.totalHours - skillMetrics.completedHours);
+  const estimatedWeeksLeft =
+    remainingHours > 0 ? Math.ceil(remainingHours / Math.max(1, weeklyStudyHours)) : 0;
+
+  const recommendedNextStep = useMemo(() => {
+    if (!activePlan) {
+      return {
+        eyebrow: 'Recommended Next Step · Step 1',
+        title: 'Discover and select your primary career roadmap',
+        description:
+          'Generate personalized career paths matched to your skills and branch to unlock your study roadmap and applied projects.',
+        ctaLabel: 'Explore Career Paths',
+        action: () => onNavigate('careers'),
+      };
+    }
+
+    const evaluatedSubmissionIds = new Set(evaluations.map((e) => e.submissionId));
+    const unevaluatedSub = submissions.find((s) => !evaluatedSubmissionIds.has(s.id));
+    if (unevaluatedSub) {
+      return {
+        eyebrow: 'Recommended Next Step · Code Review',
+        title: `Request AI Evaluation for "${unevaluatedSub.projectTitle}" (v${unevaluatedSub.version})`,
+        description:
+          'Your latest project submission has not been scored yet. Run automated checks and get rubric feedback.',
+        ctaLabel: 'Open Evaluation',
+        action: () => onNavigate('evaluation'),
+      };
+    }
+
+    const nearlyDoneProject = workspaces.find(
+      (w) => w.status === 'in_progress' && w.progressPercent >= 50
+    );
+    if (nearlyDoneProject) {
+      return {
+        eyebrow: 'Recommended Next Step · Applied Project',
+        title: `Finish & submit "${nearlyDoneProject.title}" (${nearlyDoneProject.progressPercent}% done)`,
+        description:
+          'You are over halfway through this workspace. Complete remaining requirements and submit your GitHub repo or deliverables.',
+        ctaLabel: 'Continue Project',
+        action: () => onNavigate('projects'),
+      };
+    }
+
+    const nextSkill = [...roadmapSkills]
+      .sort((a, b) => a.priorityOrder - b.priorityOrder)
+      .find((s) => !s.isCompleted);
+    if (nextSkill) {
+      return {
+        eyebrow: `Recommended Next Step · ${nextSkill.phase}`,
+        title: `Study Skill #${nextSkill.priorityOrder}: ${nextSkill.name}`,
+        description: `Complete the ${nextSkill.checklist.length}-task checklist, curated free resources, and practice questions (~${nextSkill.estimatedHours} hrs).`,
+        ctaLabel: 'Open in Skill Studio',
+        action: () => onOpenSkillStudio(nextSkill.id),
+      };
+    }
+
+    const planWorkspaces = workspaces.filter((w) => w.planId === activePlan.id);
+    if (planWorkspaces.length === 0) {
+      return {
+        eyebrow: 'Recommended Next Step · Portfolio Proof',
+        title: `Start your first ${activePlan.careerTitle} project`,
+        description:
+          'All roadmap skills are ready—apply what you learned in a Beginner, Intermediate, or Advanced project.',
+        ctaLabel: 'Start First Project',
+        action: () => onNavigate('projects'),
+      };
+    }
+
+    return {
+      eyebrow: 'Recommended Next Step · Milestone Reached',
+      title: 'Review your project evaluations or explore a new track',
+      description:
+        'Your active roadmap skills and project deliverables are up to date. Check your rubric feedback or discover additional career paths.',
+      ctaLabel: 'View Evaluations',
+      action: () => onNavigate('evaluation'),
+    };
+  }, [activePlan, evaluations, submissions, workspaces, roadmapSkills, onNavigate, onOpenSkillStudio]);
+
   const currentSkillsList = Array.isArray(profile.currentSkills) ? profile.currentSkills : [];
   const areasList = Array.isArray(profile.areasOfInterest) ? profile.areasOfInterest : [];
   const careerInterestsList = Array.isArray(profile.careerInterests) ? profile.careerInterests : [];
@@ -207,14 +311,16 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onNavigate('login')}
-          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
-        >
-          Edit Profile
-          <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0 self-start sm:self-auto print:hidden">
+          <button
+            type="button"
+            onClick={() => onNavigate('login')}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            Edit Profile
+            <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       {/* 1. Complete Student Profile Details Card */}
@@ -405,6 +511,34 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
         </div>
       </div>
 
+      {/* Recommended Next Step Guidance Banner */}
+      <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 print:hidden">
+        <div className="flex items-start gap-3.5">
+          <div className="w-9 h-9 rounded-lg bg-blue-700 text-white flex items-center justify-center shrink-0 mt-0.5">
+            <Compass className="w-4 h-4" aria-hidden="true" />
+          </div>
+          <div>
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-800">
+              {recommendedNextStep.eyebrow}
+            </p>
+            <h2 className="font-display text-base font-bold text-slate-900 mt-0.5">
+              {recommendedNextStep.title}
+            </h2>
+            <p className="text-xs text-slate-600 mt-0.5 leading-relaxed max-w-2xl">
+              {recommendedNextStep.description}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={recommendedNextStep.action}
+          className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start md:self-auto"
+        >
+          {recommendedNextStep.ctaLabel}
+          <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+      </div>
+
       {/* 3. Detailed Career & Skill Progress + Projects Completed */}
       <div className="grid lg:grid-cols-12 gap-8 items-start">
         {/* Left 7 Cols: Career Progress, Phase Breakdown & Skill Progress List */}
@@ -484,6 +618,48 @@ export const DashboardModule: React.FC<DashboardModuleProps> = ({
                     </p>
                   </div>
                 ))}
+              </div>
+
+              {/* Study Pace & Completion ETA */}
+              <div className="bg-slate-50 border border-slate-200/80 rounded-lg px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-slate-700">
+                  <Clock className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
+                  <span>
+                    <strong className="text-slate-900">Study Pace &amp; ETA:</strong>{' '}
+                    {remainingHours > 0 ? (
+                      <>
+                        <span className="font-mono font-semibold text-blue-800">
+                          ~{estimatedWeeksLeft} wk{estimatedWeeksLeft === 1 ? '' : 's'} left
+                        </span>{' '}
+                        <span className="text-slate-500">
+                          ({remainingHours} remaining hrs at {weeklyStudyHours} hrs/wk)
+                        </span>
+                      </>
+                    ) : (
+                      <span className="font-semibold text-emerald-700">
+                        All {skillMetrics.totalHours} roadmap hours completed!
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0 print:hidden">
+                  <span className="text-[11px] font-medium text-slate-500 mr-1">Weekly pace:</span>
+                  {[5, 10, 15, 20].map((hrs) => (
+                    <button
+                      key={hrs}
+                      type="button"
+                      onClick={() => handleChangeWeeklyHours(hrs)}
+                      className={`px-2 py-1 text-[11px] font-mono rounded-md border transition-colors ${
+                        weeklyStudyHours === hrs
+                          ? 'bg-blue-700 text-white border-blue-700 font-semibold'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      {hrs}h
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Compact Skill Table */}

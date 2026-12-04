@@ -1,9 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   Briefcase,
   CheckCircle2,
+  Columns3,
   Compass,
   RefreshCw,
 } from 'lucide-react';
@@ -14,16 +15,19 @@ import type {
   StudentProfile,
 } from '../types/career';
 import { buildProfileFingerprint } from '../services/careerStorage';
+import { formatFirestoreErrorMessage } from '../firebase';
 
 interface CareerSuggestionsModuleProps {
   profile: StudentProfile;
   suggestionSet: CareerSuggestionSet | null;
   careerPlans: CareerPlan[];
-  onGenerateSuggestions: () => Promise<void>;
+  onGenerateSuggestions: (forceRefresh?: boolean) => Promise<void>;
   onSelectCareer: (career: CareerSuggestion) => Promise<void>;
   onOpenExistingPlan: (planId: string) => void;
   onEditProfile: () => void;
 }
+
+type DifficultyFilter = 'all' | CareerSuggestion['difficultyLevel'];
 
 export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = ({
   profile,
@@ -37,19 +41,22 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [buildingCareerId, setBuildingCareerId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [showCompare, setShowCompare] = useState(false);
+  const [compareIds, setCompareIds] = useState<string[]>([]);
+  const [difficultyFilter, setDifficultyFilter] = useState<DifficultyFilter>('all');
   const autoTriggeredRef = useRef(false);
 
   const currentFingerprint = buildProfileFingerprint(profile);
   const isProfileOutdated =
     Boolean(suggestionSet) && suggestionSet?.profileFingerprint !== currentFingerprint;
 
-  const handleRefresh = async () => {
+  const handleRefresh = async (forceRefresh = true) => {
     setError(null);
     setLoadingSuggestions(true);
     try {
-      await onGenerateSuggestions();
+      await onGenerateSuggestions(forceRefresh);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate career suggestions.');
+      setError(formatFirestoreErrorMessage(err, 'Unable to generate career suggestions.'));
     } finally {
       setLoadingSuggestions(false);
     }
@@ -58,9 +65,39 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
   useEffect(() => {
     if (!suggestionSet && !autoTriggeredRef.current) {
       autoTriggeredRef.current = true;
-      void handleRefresh();
+      void handleRefresh(false);
     }
   }, [suggestionSet]);
+
+  const suggestions = suggestionSet?.suggestions || [];
+
+  const filteredSuggestions = useMemo(() => {
+    if (difficultyFilter === 'all') return suggestions;
+    return suggestions.filter((s) => s.difficultyLevel === difficultyFilter);
+  }, [suggestions, difficultyFilter]);
+
+  useEffect(() => {
+    if (suggestions.length >= 2 && compareIds.length === 0) {
+      setCompareIds(suggestions.slice(0, 3).map((s) => s.id));
+    }
+  }, [suggestions.length]);
+
+  const comparedCareers = useMemo(
+    () => suggestions.filter((s) => compareIds.includes(s.id)).slice(0, 3),
+    [suggestions, compareIds]
+  );
+
+  const toggleCompareCareer = (careerId: string) => {
+    setCompareIds((prev) => {
+      if (prev.includes(careerId)) {
+        return prev.filter((id) => id !== careerId);
+      }
+      if (prev.length >= 3) {
+        return [...prev.slice(1), careerId];
+      }
+      return [...prev, careerId];
+    });
+  };
 
   const handleChooseCareer = async (career: CareerSuggestion) => {
     setError(null);
@@ -68,13 +105,11 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
     try {
       await onSelectCareer(career);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to build roadmap for this career.');
+      setError(formatFirestoreErrorMessage(err, 'Unable to build roadmap for this career.'));
     } finally {
       setBuildingCareerId(null);
     }
   };
-
-  const suggestions = suggestionSet?.suggestions || [];
 
   return (
     <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 lg:py-12">
@@ -94,6 +129,20 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
         </div>
 
         <div className="flex flex-wrap items-center gap-3 shrink-0">
+          {suggestions.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => setShowCompare((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                showCompare
+                  ? 'bg-blue-50 text-blue-800 border border-blue-200'
+                  : 'text-slate-700 bg-slate-100 hover:bg-slate-200'
+              }`}
+            >
+              <Columns3 className="w-3.5 h-3.5" aria-hidden="true" />
+              {showCompare ? 'Hide Comparison' : 'Compare Paths'}
+            </button>
+          )}
           <button
             type="button"
             onClick={onEditProfile}
@@ -103,7 +152,7 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
           </button>
           <button
             type="button"
-            onClick={handleRefresh}
+            onClick={() => void handleRefresh(true)}
             disabled={loadingSuggestions || Boolean(buildingCareerId)}
             className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
           >
@@ -123,7 +172,7 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
           </p>
           <button
             type="button"
-            onClick={handleRefresh}
+            onClick={() => void handleRefresh(true)}
             className="px-3.5 py-1.5 text-xs font-semibold text-amber-950 bg-amber-200/70 hover:bg-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             Regenerate Suggestions
@@ -142,11 +191,104 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
           </div>
           <button
             type="button"
-            onClick={handleRefresh}
+            onClick={() => void handleRefresh(true)}
             className="text-xs font-semibold text-red-900 underline whitespace-nowrap shrink-0"
           >
             Retry
           </button>
+        </div>
+      )}
+
+      {showCompare && suggestions.length >= 2 && (
+        <div className="mb-8 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+            <div>
+              <h2 className="font-display text-lg font-bold text-slate-900">
+                Side-by-Side Career Path Comparison
+              </h2>
+              <p className="text-xs text-slate-500">
+                Select up to 3 recommended roles to compare skill gaps and internship ramp-up.
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {suggestions.map((c) => {
+                const selected = compareIds.includes(c.id);
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => toggleCompareCareer(c.id)}
+                    className={`px-2.5 py-1 text-xs rounded-md border transition-colors ${
+                      selected
+                        ? 'bg-blue-50 text-blue-800 border-blue-300 font-medium'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    {c.title}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {comparedCareers.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-2.5 pr-4 font-semibold w-36">Criteria</th>
+                    {comparedCareers.map((c) => (
+                      <th key={c.id} className="py-2.5 px-3 font-bold text-sm text-slate-900 min-w-[210px]">
+                        {c.title}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  <tr>
+                    <td className="py-3 pr-4 font-medium text-slate-500">Ramp-Up Tier</td>
+                    {comparedCareers.map((c) => (
+                      <td key={c.id} className="py-3 px-3 font-medium text-slate-800">
+                        {c.difficultyLevel}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 font-medium text-slate-500">Skill Match</td>
+                    {comparedCareers.map((c) => {
+                      const matched = Array.isArray(c.matchedSkills) ? c.matchedSkills.length : 0;
+                      const total = Array.isArray(c.requiredSkills) ? c.requiredSkills.length : 0;
+                      const pct = total > 0 ? Math.round((matched / total) * 100) : 0;
+                      return (
+                        <td key={c.id} className="py-3 px-3 font-mono tabular-nums text-slate-900">
+                          {matched}/{total} ({pct}%)
+                        </td>
+                      );
+                    })}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 font-medium text-slate-500 align-top">Skills to Build</td>
+                    {comparedCareers.map((c) => (
+                      <td key={c.id} className="py-3 px-3 text-slate-700 align-top leading-relaxed">
+                        {(Array.isArray(c.missingSkills) && c.missingSkills.length > 0
+                          ? c.missingSkills
+                          : c.requiredSkills || []
+                        ).join(' · ')}
+                      </td>
+                    ))}
+                  </tr>
+                  <tr>
+                    <td className="py-3 pr-4 font-medium text-slate-500 align-top">Internship Outlook</td>
+                    {comparedCareers.map((c) => (
+                      <td key={c.id} className="py-3 px-3 text-slate-600 align-top leading-relaxed">
+                        {c.internshipOutlook}
+                      </td>
+                    ))}
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -176,41 +318,112 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
           </p>
           <button
             type="button"
-            onClick={handleRefresh}
+            onClick={() => void handleRefresh(true)}
             className="px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors"
           >
             Generate Career Suggestions
           </button>
         </div>
       ) : (
-        <div className="grid md:grid-cols-2 gap-6">
-          {suggestions.map((career) => {
-            const existingPlan = careerPlans.find(
-              (p) => p.careerId === career.id || p.careerTitle.toLowerCase() === career.title.toLowerCase()
-            );
-            const isBuildingThis = buildingCareerId === career.id;
+        <>
+          {suggestions.length >= 2 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+              <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: `All Paths (${suggestions.length})` },
+                    {
+                      id: 'Accessible Now',
+                      label: `Accessible Now (${suggestions.filter((s) => s.difficultyLevel === 'Accessible Now').length})`,
+                    },
+                    {
+                      id: 'Moderate Ramp-Up',
+                      label: `Moderate Ramp-Up (${suggestions.filter((s) => s.difficultyLevel === 'Moderate Ramp-Up').length})`,
+                    },
+                    {
+                      id: 'Stretch Goal',
+                      label: `Stretch Goal (${suggestions.filter((s) => s.difficultyLevel === 'Stretch Goal').length})`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDifficultyFilter(tab.id)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      difficultyFilter === tab.id
+                        ? 'bg-white text-slate-900 shadow-sm'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <span className="text-xs text-slate-500 font-mono tabular-nums">
+                Showing {filteredSuggestions.length} of {suggestions.length} roles
+              </span>
+            </div>
+          )}
 
-            const matchedSkills = Array.isArray(career.matchedSkills) ? career.matchedSkills : [];
-            const requiredSkills = Array.isArray(career.requiredSkills) ? career.requiredSkills : [];
-            const missingSkills = Array.isArray(career.missingSkills) ? career.missingSkills : [];
-
-            return (
-              <article
-                key={career.id}
-                className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between transition-colors hover:border-slate-300"
+          {filteredSuggestions.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center">
+              <p className="text-sm text-slate-600 mb-3">
+                No career recommendations match the selected ramp-up tier.
+              </p>
+              <button
+                type="button"
+                onClick={() => setDifficultyFilter('all')}
+                className="text-xs font-semibold text-blue-700 hover:underline"
               >
-                <div>
-                  <p className="text-xs font-medium text-slate-500 mb-2">
-                    {career.difficultyLevel} ·{' '}
-                    <span className="font-mono tabular-nums">
-                      {matchedSkills.length}/{requiredSkills.length}
-                    </span>{' '}
-                    core skills matched
-                  </p>
+                Show all career paths
+              </button>
+            </div>
+          ) : (
+            <div className="grid md:grid-cols-2 gap-6">
+              {filteredSuggestions.map((career) => {
+                const existingPlan = careerPlans.find(
+                  (p) => p.careerId === career.id || p.careerTitle.toLowerCase() === career.title.toLowerCase()
+                );
+                const isBuildingThis = buildingCareerId === career.id;
 
-                  <h2 className="font-display text-xl font-bold text-slate-900 mb-2">
-                    {career.title}
-                  </h2>
+                const matchedSkills = Array.isArray(career.matchedSkills) ? career.matchedSkills : [];
+                const requiredSkills = Array.isArray(career.requiredSkills) ? career.requiredSkills : [];
+                const missingSkills = Array.isArray(career.missingSkills) ? career.missingSkills : [];
+                const matchPercent =
+                  requiredSkills.length > 0
+                    ? Math.min(100, Math.round((matchedSkills.length / requiredSkills.length) * 100))
+                    : 0;
+
+                return (
+                  <article
+                    key={career.id}
+                    className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between transition-colors hover:border-slate-300"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-3 mb-2">
+                        <p className="text-xs font-medium text-slate-500">
+                          {career.difficultyLevel} ·{' '}
+                          <span className="font-mono tabular-nums">
+                            {matchedSkills.length}/{requiredSkills.length}
+                          </span>{' '}
+                          core skills matched
+                        </p>
+                        <span className="text-xs font-mono tabular-nums font-semibold text-blue-700">
+                          {matchPercent}% fit
+                        </span>
+                      </div>
+
+                      <div className="h-1 bg-slate-100 rounded-full overflow-hidden mb-3">
+                        <div
+                          className="h-full bg-blue-700 rounded-full transition-all"
+                          style={{ width: `${matchPercent}%` }}
+                        />
+                      </div>
+
+                      <h2 className="font-display text-xl font-bold text-slate-900 mb-2">
+                        {career.title}
+                      </h2>
 
                   <p className="text-sm text-slate-800 leading-relaxed mb-3">
                     {career.fitSummary}
@@ -282,10 +495,12 @@ export const CareerSuggestionsModule: React.FC<CareerSuggestionsModuleProps> = (
                     </button>
                   )}
                 </div>
-              </article>
-            );
-          })}
-        </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
     </section>
   );

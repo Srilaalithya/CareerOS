@@ -12,6 +12,74 @@ const PRIMARY_MODEL = 'gemini-4-hydrogen';
 const FAST_MODEL = 'gemini-3.1-flash-lite';
 let searchGroundingCooldownUntil = 0;
 const modelQuotaCooldownUntil = new Map<string, number>();
+const modelTransientCooldownUntil = new Map<string, number>();
+
+interface CacheEntry<T = unknown> {
+  expiresAt: number;
+  value: T;
+}
+
+const RESPONSE_CACHE_TTL_MS = 3 * 60 * 1000;
+const RESPONSE_CACHE_MAX_ENTRIES = 60;
+const aiResponseCache = new Map<string, CacheEntry>();
+const aiInFlightRequests = new Map<string, Promise<unknown>>();
+
+function getCachedResponse<T>(key: string): T | undefined {
+  const entry = aiResponseCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    aiResponseCache.delete(key);
+    return undefined;
+  }
+  return entry.value as T;
+}
+
+function setCachedResponse<T>(key: string, value: T): void {
+  if (aiResponseCache.size >= RESPONSE_CACHE_MAX_ENTRIES) {
+    const oldestKey = aiResponseCache.keys().next().value;
+    if (oldestKey) aiResponseCache.delete(oldestKey);
+  }
+  aiResponseCache.set(key, {
+    expiresAt: Date.now() + RESPONSE_CACHE_TTL_MS,
+    value,
+  });
+}
+
+async function runWithResponseCache<T>(
+  key: string,
+  bypassCache: boolean,
+  producer: () => Promise<T>
+): Promise<{ data: T; cacheStatus: 'HIT' | 'COALESCED' | 'MISS' | 'BYPASS' }> {
+  if (!bypassCache) {
+    const cached = getCachedResponse<T>(key);
+    if (cached !== undefined) {
+      return { data: cached, cacheStatus: 'HIT' };
+    }
+    const existingFlight = aiInFlightRequests.get(key) as Promise<T> | undefined;
+    if (existingFlight) {
+      const data = await existingFlight;
+      return { data, cacheStatus: 'COALESCED' };
+    }
+  }
+
+  const flight = producer()
+    .then((result) => {
+      setCachedResponse(key, result);
+      return result;
+    })
+    .finally(() => {
+      if (aiInFlightRequests.get(key) === flight) {
+        aiInFlightRequests.delete(key);
+      }
+    });
+
+  aiInFlightRequests.set(key, flight);
+  const data = await flight;
+  return { data, cacheStatus: bypassCache ? 'BYPASS' : 'MISS' };
+}
+
+let cachedAiKey = '';
+let cachedAiClient: GoogleGenAI | null = null;
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -22,14 +90,18 @@ function getGeminiClient(): GoogleGenAI {
     err.status = 503;
     throw err;
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiKey = apiKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return cachedAiClient;
 }
 
 function isDailyQuotaError(error: unknown): boolean {
@@ -43,15 +115,24 @@ function isDailyQuotaError(error: unknown): boolean {
   );
 }
 
+function isModelNotFoundError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('not found');
+}
+
 function isTransientError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
   return (
     msg.includes('503') ||
     msg.includes('500') ||
+    msg.includes('502') ||
     msg.includes('504') ||
     msg.includes('UNAVAILABLE') ||
     msg.includes('high demand') ||
-    msg.includes('timed out')
+    msg.includes('timed out') ||
+    msg.includes('fetch failed') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT')
   );
 }
 
@@ -75,52 +156,84 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): 
 
 async function generateContentFast<T>(
   runForModel: (model: string, thinkingLevel: ThinkingLevel | undefined) => Promise<T>,
-  budgetMs = 10500
+  optionsOrBudget?: number | { budgetMs?: number; preferFastModel?: boolean }
 ): Promise<T> {
-  const deadline = Date.now() + Math.max(4000, budgetMs);
-  const candidates: Array<{ model: string; thinking: ThinkingLevel | undefined; delayMs: number }> = [
-    { model: FAST_MODEL, thinking: undefined, delayMs: 0 },
-    { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, delayMs: 150 },
-    { model: FAST_MODEL, thinking: undefined, delayMs: 300 },
-  ];
+  const opts =
+    typeof optionsOrBudget === 'number'
+      ? { budgetMs: optionsOrBudget, preferFastModel: false }
+      : { budgetMs: optionsOrBudget?.budgetMs ?? 15000, preferFastModel: Boolean(optionsOrBudget?.preferFastModel) };
+
+  const deadline = Date.now() + Math.max(5000, opts.budgetMs);
+  const candidates: Array<{ model: string; thinking: ThinkingLevel | undefined; capMs: number }> =
+    opts.preferFastModel
+      ? [
+          { model: FAST_MODEL, thinking: undefined, capMs: 7500 },
+          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, capMs: 8500 },
+        ]
+      : [
+          { model: PRIMARY_MODEL, thinking: ThinkingLevel.LOW, capMs: 8500 },
+          { model: FAST_MODEL, thinking: undefined, capMs: 7500 },
+        ];
+
+  const now = Date.now();
+  const bothTransientCooldown =
+    (modelTransientCooldownUntil.get(PRIMARY_MODEL) || 0) > now &&
+    (modelTransientCooldownUntil.get(FAST_MODEL) || 0) > now;
 
   let lastErr: unknown;
+  let attemptsRun = 0;
+
   for (let i = 0; i < candidates.length; i++) {
     const candidate = candidates[i];
-    const cooldownUntil = modelQuotaCooldownUntil.get(candidate.model) || 0;
-    if (Date.now() < cooldownUntil) {
+    const quotaCooldown = modelQuotaCooldownUntil.get(candidate.model) || 0;
+    if (Date.now() < quotaCooldown) {
       continue;
     }
 
+    // If one model just returned 503/timeout, route around it for 45s unless both models are on cooldown
+    const transientCooldown = modelTransientCooldownUntil.get(candidate.model) || 0;
+    if (!bothTransientCooldown && Date.now() < transientCooldown && attemptsRun === 0) {
+      const altModel = candidate.model === PRIMARY_MODEL ? FAST_MODEL : PRIMARY_MODEL;
+      const altTransient = modelTransientCooldownUntil.get(altModel) || 0;
+      const altQuota = modelQuotaCooldownUntil.get(altModel) || 0;
+      if (Date.now() >= altTransient && Date.now() >= altQuota) {
+        continue;
+      }
+    }
+
     const remainingMs = deadline - Date.now();
-    if (remainingMs <= 1000) {
+    if (remainingMs <= 1200) {
       break;
     }
 
-    if (candidate.delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, Math.min(candidate.delayMs, remainingMs - 800)));
-    }
-
-    const attemptTimeout = Math.max(2000, Math.min(5500, deadline - Date.now()));
+    attemptsRun++;
+    const attemptTimeout = Math.max(2500, Math.min(candidate.capMs, deadline - Date.now()));
     try {
-      return await withTimeout(
+      const res = await withTimeout(
         runForModel(candidate.model, candidate.thinking),
         attemptTimeout,
         `Gemini (${candidate.model})`
       );
+      modelTransientCooldownUntil.delete(candidate.model);
+      return res;
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      console.warn(`Gemini attempt ${i + 1} (${candidate.model}) failed:`, msg.slice(0, 180));
+      console.warn(`Gemini attempt ${i + 1} (${candidate.model}) failed:`, msg.slice(0, 220));
 
       if (isDailyQuotaError(err)) {
-        // Put quota-exhausted model on 5-minute cooldown and immediately try next model without sleeping
         modelQuotaCooldownUntil.set(candidate.model, Date.now() + 5 * 60 * 1000);
         continue;
       }
-      if (!isTransientError(err)) {
-        throw err;
+      if (isModelNotFoundError(err)) {
+        modelQuotaCooldownUntil.set(candidate.model, Date.now() + 10 * 60 * 1000);
+        continue;
       }
+      if (isTransientError(err)) {
+        modelTransientCooldownUntil.set(candidate.model, Date.now() + 45 * 1000);
+        continue;
+      }
+      throw err;
     }
   }
 
@@ -257,6 +370,18 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  app.use('/api', (_req, res, next) => {
+    const startedAt = Date.now();
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (!res.headersSent) {
+        res.setHeader('Server-Timing', `total;dur=${Date.now() - startedAt}`);
+      }
+      return origJson(body);
+    }) as typeof res.json;
+    next();
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'careeros-api' });
   });
@@ -272,6 +397,7 @@ async function startServer() {
         currentSkills,
         areasOfInterest,
         careerInterests,
+        forceRefresh,
       } = req.body || {};
 
       if (!name || !yearOfStudy) {
@@ -279,126 +405,144 @@ async function startServer() {
       }
 
       const ai = getGeminiClient();
+      const cacheKey = JSON.stringify([
+        'careers',
+        String(yearOfStudy),
+        String(branch || '').trim().toLowerCase(),
+        String(skillLevel || ''),
+        Array.isArray(currentSkills) ? currentSkills.map((s) => String(s).trim().toLowerCase()).sort() : [],
+        Array.isArray(areasOfInterest) ? areasOfInterest.map((s) => String(s).trim().toLowerCase()).sort() : [],
+        Array.isArray(careerInterests) ? careerInterests.map((s) => String(s).trim().toLowerCase()).sort() : [],
+      ]);
 
-      const prompt = [
-        `You are an expert university career advisor helping a college student discover realistic, high-growth tech and interdisciplinary career paths.`,
-        `Student Profile:`,
-        `- Name: ${String(name).slice(0, 100)}`,
-        `- Year of Study: ${String(yearOfStudy)}`,
-        `- Academic Branch / Major: ${String(branch || 'General Engineering / Computing').slice(0, 100)}`,
-        `- Self-Assessed Skill Level: ${String(skillLevel || 'Beginner')}`,
-        `- Current Skills Known: ${Array.isArray(currentSkills) && currentSkills.length > 0 ? currentSkills.join(', ') : 'None listed yet (starting fresh)'}`,
-        `- Areas of Interest: ${Array.isArray(areasOfInterest) && areasOfInterest.length > 0 ? areasOfInterest.join(', ') : 'Open to exploration'}`,
-        `- Career Interests: ${Array.isArray(careerInterests) && careerInterests.length > 0 ? careerInterests.join(', ') : 'Open to suggestions'}`,
-        ``,
-        `Generate 4 to 5 distinct, personalized career path recommendations tailored to this student.`,
-        `Include well-known internship-friendly roles (such as Frontend Developer, Full Stack Developer, AI/ML Engineer, Data Scientist, Backend Engineer, Cloud Engineer, etc.) when relevant to their interests and abilities, plus adjacent paths they would thrive in.`,
-        `For each career path, clearly separate matchedSkills (from their existing skills) vs missingSkills (skills they need to learn), provide an accurate jobDescription tailored to college/internship/entry-level reality, and provide actionable internshipOutlook guidance.`,
-      ].join('\n');
+      const { data: suggestions, cacheStatus } = await runWithResponseCache(
+        cacheKey,
+        Boolean(forceRefresh),
+        async () => {
+          const prompt = [
+            `You are an expert university career advisor helping a college student discover realistic, high-growth tech and interdisciplinary career paths.`,
+            `Student Profile:`,
+            `- Name: ${String(name).slice(0, 100)}`,
+            `- Year of Study: ${String(yearOfStudy)}`,
+            `- Academic Branch / Major: ${String(branch || 'General Engineering / Computing').slice(0, 100)}`,
+            `- Self-Assessed Skill Level: ${String(skillLevel || 'Beginner')}`,
+            `- Current Skills Known: ${Array.isArray(currentSkills) && currentSkills.length > 0 ? currentSkills.join(', ') : 'None listed yet (starting fresh)'}`,
+            `- Areas of Interest: ${Array.isArray(areasOfInterest) && areasOfInterest.length > 0 ? areasOfInterest.join(', ') : 'Open to exploration'}`,
+            `- Career Interests: ${Array.isArray(careerInterests) && careerInterests.length > 0 ? careerInterests.join(', ') : 'Open to suggestions'}`,
+            ``,
+            `Generate 4 to 5 distinct, personalized career path recommendations tailored to this student.`,
+            `Include well-known internship-friendly roles (such as Frontend Developer, Full Stack Developer, AI/ML Engineer, Data Scientist, Backend Engineer, Cloud Engineer, etc.) when relevant to their interests and abilities, plus adjacent paths they would thrive in.`,
+            `For each career path, clearly separate matchedSkills (from their existing skills) vs missingSkills (skills they need to learn), provide an accurate jobDescription tailored to college/internship/entry-level reality, and provide actionable internshipOutlook guidance.`,
+          ].join('\n');
 
-      const response = await generateContentFast((model, thinkingLevel) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
-            systemInstruction:
-              'Provide realistic, encouraging, accurate career guidance grounded in current software and tech industry internship expectations. Never fabricate fake company names or unrealistic claims.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING, description: 'Short kebab-case slug identifier' },
-                  title: { type: Type.STRING, description: 'Career role title' },
-                  fitSummary: {
-                    type: Type.STRING,
-                    description: '2-sentence personalized rationale connecting to student profile',
-                  },
-                  jobDescription: {
-                    type: Type.STRING,
-                    description: 'Clear 2-3 sentence description of day-to-day role and internship scope',
-                  },
-                  requiredSkills: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: '6 to 8 core technical and practical skills needed',
-                  },
-                  matchedSkills: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: 'Subset of skills the student already knows',
-                  },
-                  missingSkills: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                    description: 'Skills the student still needs to learn or strengthen',
-                  },
-                  difficultyLevel: {
-                    type: Type.STRING,
-                    description: 'One of: Accessible Now, Moderate Ramp-Up, Stretch Goal',
-                  },
-                  internshipOutlook: {
-                    type: Type.STRING,
-                    description: 'Practical 1-2 sentence advice on becoming internship-ready for this path',
+          const response = await generateContentFast((model, thinkingLevel) =>
+            ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+                systemInstruction:
+                  'Provide realistic, encouraging, accurate career guidance grounded in current software and tech industry internship expectations. Never fabricate fake company names or unrealistic claims.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING, description: 'Short kebab-case slug identifier' },
+                      title: { type: Type.STRING, description: 'Career role title' },
+                      fitSummary: {
+                        type: Type.STRING,
+                        description: '2-sentence personalized rationale connecting to student profile',
+                      },
+                      jobDescription: {
+                        type: Type.STRING,
+                        description: 'Clear 2-3 sentence description of day-to-day role and internship scope',
+                      },
+                      requiredSkills: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description: '6 to 8 core technical and practical skills needed',
+                      },
+                      matchedSkills: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description: 'Subset of skills the student already knows',
+                      },
+                      missingSkills: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                        description: 'Skills the student still needs to learn or strengthen',
+                      },
+                      difficultyLevel: {
+                        type: Type.STRING,
+                        description: 'One of: Accessible Now, Moderate Ramp-Up, Stretch Goal',
+                      },
+                      internshipOutlook: {
+                        type: Type.STRING,
+                        description: 'Practical 1-2 sentence advice on becoming internship-ready for this path',
+                      },
+                    },
+                    required: [
+                      'id',
+                      'title',
+                      'fitSummary',
+                      'jobDescription',
+                      'requiredSkills',
+                      'matchedSkills',
+                      'missingSkills',
+                      'difficultyLevel',
+                      'internshipOutlook',
+                    ],
                   },
                 },
-                required: [
-                  'id',
-                  'title',
-                  'fitSummary',
-                  'jobDescription',
-                  'requiredSkills',
-                  'matchedSkills',
-                  'missingSkills',
-                  'difficultyLevel',
-                  'internshipOutlook',
-                ],
               },
-            },
-          },
-        })
+            })
+          );
+
+          const rawText = (response.text || '[]').trim();
+          const parsedRaw = parseJsonSafe<unknown>(rawText, []);
+          const parsed = Array.isArray(parsedRaw)
+            ? parsedRaw
+            : Array.isArray((parsedRaw as { suggestions?: unknown[] })?.suggestions)
+              ? (parsedRaw as { suggestions: unknown[] }).suggestions
+              : [];
+          if (parsed.length === 0) {
+            const emptyErr = new Error('Gemini returned an empty career list. Please try again.') as Error & { status?: number };
+            emptyErr.status = 502;
+            throw emptyErr;
+          }
+
+          return parsed.slice(0, 6).map((item, idx) => {
+            const diff =
+              item.difficultyLevel === 'Accessible Now' ||
+              item.difficultyLevel === 'Moderate Ramp-Up' ||
+              item.difficultyLevel === 'Stretch Goal'
+                ? item.difficultyLevel
+                : 'Moderate Ramp-Up';
+
+            return {
+              id: sanitizeSlug(item.id || item.title, 'career', idx),
+              title: String(item.title || 'Software Engineer').slice(0, 120),
+              fitSummary: String(item.fitSummary || '').slice(0, 600),
+              jobDescription: String(item.jobDescription || '').slice(0, 1000),
+              requiredSkills: Array.isArray(item.requiredSkills)
+                ? item.requiredSkills.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12)
+                : [],
+              matchedSkills: Array.isArray(item.matchedSkills)
+                ? item.matchedSkills.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12)
+                : [],
+              missingSkills: Array.isArray(item.missingSkills)
+                ? item.missingSkills.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12)
+                : [],
+              difficultyLevel: diff,
+              internshipOutlook: String(item.internshipOutlook || '').slice(0, 500),
+            };
+          });
+        }
       );
 
-      const rawText = (response.text || '[]').trim();
-      const parsedRaw = parseJsonSafe<unknown>(rawText, []);
-      const parsed = Array.isArray(parsedRaw)
-        ? parsedRaw
-        : Array.isArray((parsedRaw as { suggestions?: unknown[] })?.suggestions)
-          ? (parsedRaw as { suggestions: unknown[] }).suggestions
-          : [];
-      if (parsed.length === 0) {
-        return res.status(502).json({ error: 'Gemini returned an empty career list. Please try again.' });
-      }
-
-      const suggestions = parsed.slice(0, 6).map((item, idx) => {
-        const diff =
-          item.difficultyLevel === 'Accessible Now' ||
-          item.difficultyLevel === 'Moderate Ramp-Up' ||
-          item.difficultyLevel === 'Stretch Goal'
-            ? item.difficultyLevel
-            : 'Moderate Ramp-Up';
-
-        return {
-          id: sanitizeSlug(item.id || item.title, 'career', idx),
-          title: String(item.title || 'Software Engineer').slice(0, 120),
-          fitSummary: String(item.fitSummary || '').slice(0, 600),
-          jobDescription: String(item.jobDescription || '').slice(0, 1000),
-          requiredSkills: Array.isArray(item.requiredSkills)
-            ? item.requiredSkills.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12)
-            : [],
-          matchedSkills: Array.isArray(item.matchedSkills)
-            ? item.matchedSkills.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12)
-            : [],
-          missingSkills: Array.isArray(item.missingSkills)
-            ? item.missingSkills.map((s: unknown) => String(s).slice(0, 60)).slice(0, 12)
-            : [],
-          difficultyLevel: diff,
-          internshipOutlook: String(item.internshipOutlook || '').slice(0, 500),
-        };
-      });
-
+      res.setHeader('X-Cache', cacheStatus);
       return res.json({ suggestions });
     } catch (error) {
       const { status, message } = formatGeminiError(error);
@@ -604,7 +748,7 @@ async function startServer() {
   // ── Module 5: 3-Tier Career Project Suggestions ───────────────────────────
   app.post('/api/projects/suggest', async (req, res) => {
     try {
-      const { studentProfile, activePlan } = req.body || {};
+      const { studentProfile, activePlan, forceRefresh } = req.body || {};
       if (!activePlan?.careerTitle) {
         return res.status(400).json({ error: 'Active career plan title is required.' });
       }
@@ -621,129 +765,146 @@ async function startServer() {
         ? studentProfile.currentSkills.slice(0, 20).map((s: unknown) => String(s).slice(0, 60))
         : [];
 
-      const prompt = [
-        `Design 3 concise portfolio projects for a college student pursuing "${safeCareerTitle}" (${safeYear}, ${safeBranch}, ${safeSkillLevel}; known: ${safeCurrentSkills.slice(0, 8).join(', ') || 'Basics'}; roadmap: ${safeRoadmapSkills.slice(0, 8).join(', ') || safeCareerTitle}).`,
-        `Output strictly 3 projects: one "Beginner", one "Intermediate", and one "Advanced".`,
-        `Keep each field crisp and scannable: 1-2 sentences for problemStatement, description, and expectedOutcome; 3-4 concise items each for skillsRequired, technologies, functionalRequirements, and evaluationCriteria.`,
-      ].join('\n');
+      const cacheKey = JSON.stringify([
+        'projects',
+        safeCareerTitle.toLowerCase(),
+        safeYear,
+        safeSkillLevel,
+        safeRoadmapSkills.slice(0, 8),
+      ]);
 
-      const response = await generateContentFast((model, thinkingLevel) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
-            systemInstruction:
-              'You are an engineering mentor. Return concise, practical JSON with 3 projects: Beginner, Intermediate, and Advanced.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                projects: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      id: { type: Type.STRING },
-                      title: { type: Type.STRING },
-                      problemStatement: { type: Type.STRING },
-                      description: { type: Type.STRING },
-                      difficultyLevel: {
-                        type: Type.STRING,
-                        description: 'Exactly one of: Beginner, Intermediate, Advanced',
+      const { data: projects, cacheStatus } = await runWithResponseCache(
+        cacheKey,
+        Boolean(forceRefresh),
+        async () => {
+          const prompt = [
+            `Design 3 concise portfolio projects for a college student pursuing "${safeCareerTitle}" (${safeYear}, ${safeBranch}, ${safeSkillLevel}; known: ${safeCurrentSkills.slice(0, 8).join(', ') || 'Basics'}; roadmap: ${safeRoadmapSkills.slice(0, 8).join(', ') || safeCareerTitle}).`,
+            `Output strictly 3 projects: one "Beginner", one "Intermediate", and one "Advanced".`,
+            `Keep each field crisp and scannable: 1-2 sentences for problemStatement, description, and expectedOutcome; 3-4 concise items each for skillsRequired, technologies, functionalRequirements, and evaluationCriteria.`,
+          ].join('\n');
+
+          const response = await generateContentFast((model, thinkingLevel) =>
+            ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+                systemInstruction:
+                  'You are an engineering mentor. Return concise, practical JSON with 3 projects: Beginner, Intermediate, and Advanced.',
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    projects: {
+                      type: Type.ARRAY,
+                      items: {
+                        type: Type.OBJECT,
+                        properties: {
+                          id: { type: Type.STRING },
+                          title: { type: Type.STRING },
+                          problemStatement: { type: Type.STRING },
+                          description: { type: Type.STRING },
+                          difficultyLevel: {
+                            type: Type.STRING,
+                            description: 'Exactly one of: Beginner, Intermediate, Advanced',
+                          },
+                          skillsRequired: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          technologies: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          functionalRequirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+                          expectedOutcome: { type: Type.STRING },
+                          evaluationCriteria: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        },
+                        required: [
+                          'id',
+                          'title',
+                          'problemStatement',
+                          'description',
+                          'difficultyLevel',
+                          'skillsRequired',
+                          'technologies',
+                          'functionalRequirements',
+                          'expectedOutcome',
+                          'evaluationCriteria',
+                        ],
                       },
-                      skillsRequired: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      technologies: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      functionalRequirements: { type: Type.ARRAY, items: { type: Type.STRING } },
-                      expectedOutcome: { type: Type.STRING },
-                      evaluationCriteria: { type: Type.ARRAY, items: { type: Type.STRING } },
                     },
-                    required: [
-                      'id',
-                      'title',
-                      'problemStatement',
-                      'description',
-                      'difficultyLevel',
-                      'skillsRequired',
-                      'technologies',
-                      'functionalRequirements',
-                      'expectedOutcome',
-                      'evaluationCriteria',
-                    ],
                   },
+                  required: ['projects'],
                 },
               },
-              required: ['projects'],
-            },
-          },
-        })
+            })
+          );
+
+          const parsed = parseJsonSafe<{ projects?: Array<Record<string, unknown>> }>(
+            response.text || '{}',
+            { projects: [] }
+          );
+          const rawProjects = Array.isArray(parsed.projects) ? parsed.projects : [];
+          if (rawProjects.length === 0) {
+            const emptyErr = new Error('Unable to generate project suggestions. Please try again.') as Error & { status?: number };
+            emptyErr.status = 502;
+            throw emptyErr;
+          }
+
+          const orderedLevels: Array<'Beginner' | 'Intermediate' | 'Advanced'> = [
+            'Beginner',
+            'Intermediate',
+            'Advanced',
+          ];
+
+          const normalizeList = (val: unknown, maxItems: number, maxLen: number): string[] => {
+            if (!Array.isArray(val)) return [];
+            return val
+              .map((item) => String(item || '').trim().slice(0, maxLen))
+              .filter(Boolean)
+              .slice(0, maxItems);
+          };
+
+          return orderedLevels.map((targetLevel, idx) => {
+            const matched =
+              rawProjects.find(
+                (p) => String(p?.difficultyLevel || '').trim().toLowerCase() === targetLevel.toLowerCase()
+              ) ||
+              rawProjects[idx] ||
+              rawProjects[0];
+
+            const title = String(matched?.title || `${safeCareerTitle} ${targetLevel} Project`).slice(0, 140);
+            const skillsRequired = normalizeList(matched?.skillsRequired, 8, 80);
+            const technologies = normalizeList(matched?.technologies, 8, 80);
+            const functionalRequirements = normalizeList(matched?.functionalRequirements, 8, 280);
+            const evaluationCriteria = normalizeList(matched?.evaluationCriteria, 8, 280);
+
+            return {
+              id: sanitizeSlug(`${targetLevel}-${matched?.id || title}`, 'project', idx),
+              title,
+              problemStatement: String(
+                matched?.problemStatement || `Solve a practical ${safeCareerTitle} workflow challenge at the ${targetLevel} level.`
+              ).slice(0, 1800),
+              description: String(
+                matched?.description || `Build and document a working ${targetLevel} ${safeCareerTitle} project.`
+              ).slice(0, 2800),
+              difficultyLevel: targetLevel,
+              skillsRequired:
+                skillsRequired.length > 0 ? skillsRequired : safeRoadmapSkills.slice(0, 4),
+              technologies:
+                technologies.length > 0 ? technologies : safeRoadmapSkills.slice(0, 4),
+              functionalRequirements:
+                functionalRequirements.length > 0
+                  ? functionalRequirements
+                  : ['Core feature implementation', 'Input validation & error handling', 'Documentation & README'],
+              expectedOutcome: String(
+                matched?.expectedOutcome || `A working repository demonstrating ${targetLevel.toLowerCase()} ${safeCareerTitle} engineering readiness.`
+              ).slice(0, 1400),
+              evaluationCriteria:
+                evaluationCriteria.length > 0
+                  ? evaluationCriteria
+                  : ['Meets functional requirements', 'Clean, modular code structure', 'Clear setup documentation'],
+            };
+          });
+        }
       );
 
-      const parsed = parseJsonSafe<{ projects?: Array<Record<string, unknown>> }>(
-        response.text || '{}',
-        { projects: [] }
-      );
-      const rawProjects = Array.isArray(parsed.projects) ? parsed.projects : [];
-      if (rawProjects.length === 0) {
-        return res.status(502).json({ error: 'Unable to generate project suggestions. Please try again.' });
-      }
-
-      const orderedLevels: Array<'Beginner' | 'Intermediate' | 'Advanced'> = [
-        'Beginner',
-        'Intermediate',
-        'Advanced',
-      ];
-
-      const normalizeList = (val: unknown, maxItems: number, maxLen: number): string[] => {
-        if (!Array.isArray(val)) return [];
-        return val
-          .map((item) => String(item || '').trim().slice(0, maxLen))
-          .filter(Boolean)
-          .slice(0, maxItems);
-      };
-
-      const projects = orderedLevels.map((targetLevel, idx) => {
-        const matched =
-          rawProjects.find(
-            (p) => String(p?.difficultyLevel || '').trim().toLowerCase() === targetLevel.toLowerCase()
-          ) ||
-          rawProjects[idx] ||
-          rawProjects[0];
-
-        const title = String(matched?.title || `${safeCareerTitle} ${targetLevel} Project`).slice(0, 140);
-        const skillsRequired = normalizeList(matched?.skillsRequired, 8, 80);
-        const technologies = normalizeList(matched?.technologies, 8, 80);
-        const functionalRequirements = normalizeList(matched?.functionalRequirements, 8, 280);
-        const evaluationCriteria = normalizeList(matched?.evaluationCriteria, 8, 280);
-
-        return {
-          id: sanitizeSlug(`${targetLevel}-${matched?.id || title}`, 'project', idx),
-          title,
-          problemStatement: String(
-            matched?.problemStatement || `Solve a practical ${safeCareerTitle} workflow challenge at the ${targetLevel} level.`
-          ).slice(0, 1800),
-          description: String(
-            matched?.description || `Build and document a working ${targetLevel} ${safeCareerTitle} project.`
-          ).slice(0, 2800),
-          difficultyLevel: targetLevel,
-          skillsRequired:
-            skillsRequired.length > 0 ? skillsRequired : safeRoadmapSkills.slice(0, 4),
-          technologies:
-            technologies.length > 0 ? technologies : safeRoadmapSkills.slice(0, 4),
-          functionalRequirements:
-            functionalRequirements.length > 0
-              ? functionalRequirements
-              : ['Core feature implementation', 'Input validation & error handling', 'Documentation & README'],
-          expectedOutcome: String(
-            matched?.expectedOutcome || `A working repository demonstrating ${targetLevel.toLowerCase()} ${safeCareerTitle} engineering readiness.`
-          ).slice(0, 1400),
-          evaluationCriteria:
-            evaluationCriteria.length > 0
-              ? evaluationCriteria
-              : ['Meets functional requirements', 'Clean, modular code structure', 'Clear setup documentation'],
-        };
-      });
-
+      res.setHeader('X-Cache', cacheStatus);
       return res.json({ projects });
     } catch (error) {
       const { status, message } = formatGeminiError(error);
@@ -835,127 +996,179 @@ async function startServer() {
         }
       }
 
-      // 2. Inspect public GitHub repository (SSRF-guarded allowlist: github.com + raw.githubusercontent.com)
+      // 2. Inspect public GitHub repository & Live Demo reachability concurrently
       let githubAccessible = false;
       let githubNote = 'No GitHub repository URL provided.';
       let repoFileTree: string[] = [];
       let repoMetadataSummary = '';
 
-      if (safeRepoUrl) {
+      const fetchGitHubRepo = async () => {
+        if (!safeRepoUrl) return;
         try {
           const parsedRepo = new URL(safeRepoUrl);
           const host = parsedRepo.hostname.toLowerCase();
           if (parsedRepo.protocol !== 'https:' || (host !== 'github.com' && host !== 'www.github.com')) {
             githubNote = `Repository URL (${host}) is external to github.com; automated API source fetching only queries public github.com repositories.`;
-          } else {
-            const parts = parsedRepo.pathname.split('/').filter(Boolean);
-            const owner = parts[0] || '';
-            const rawRepo = (parts[1] || '').replace(/\.git$/i, '');
-            if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(rawRepo)) {
-              githubNote = 'Invalid GitHub repository path format.';
-            } else {
-              const repoApiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(rawRepo)}`;
-              const repoRes = await fetch(repoApiUrl, {
-                headers: {
-                  Accept: 'application/vnd.github+json',
-                  'User-Agent': 'CareerOS-Evaluator',
-                },
-                signal: AbortSignal.timeout(2200),
-              });
+            return;
+          }
+          const parts = parsedRepo.pathname.split('/').filter(Boolean);
+          const owner = parts[0] || '';
+          const rawRepo = (parts[1] || '').replace(/\.git$/i, '');
+          if (!/^[a-zA-Z0-9._-]+$/.test(owner) || !/^[a-zA-Z0-9._-]+$/.test(rawRepo)) {
+            githubNote = 'Invalid GitHub repository path format.';
+            return;
+          }
+          const repoApiUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(rawRepo)}`;
+          const repoRes = await fetch(repoApiUrl, {
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'CareerOS-Evaluator',
+            },
+            signal: AbortSignal.timeout(1800),
+          });
 
-              if (!repoRes.ok) {
-                githubNote =
-                  repoRes.status === 404
-                    ? 'GitHub repository returned 404 (not found or private).'
-                    : `GitHub API returned HTTP ${repoRes.status}.`;
-              } else {
-                const repoJson = (await repoRes.json()) as {
-                  description?: string;
-                  language?: string;
-                  default_branch?: string;
-                  topics?: string[];
-                  stargazers_count?: number;
-                };
-                githubAccessible = true;
-                const defaultBranch = String(repoJson.default_branch || 'main').replace(/[^a-zA-Z0-9._/-]/g, '');
-                repoMetadataSummary = `Primary language: ${repoJson.language || 'Unknown'}; Default branch: ${defaultBranch}; Description: ${String(repoJson.description || 'None').slice(0, 240)}`;
+          if (!repoRes.ok) {
+            githubNote =
+              repoRes.status === 404
+                ? 'GitHub repository returned 404 (not found or private).'
+                : `GitHub API returned HTTP ${repoRes.status}.`;
+            return;
+          }
 
-                const treeUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(rawRepo)}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`;
-                const treeRes = await fetch(treeUrl, {
-                  headers: {
-                    Accept: 'application/vnd.github+json',
-                    'User-Agent': 'CareerOS-Evaluator',
-                  },
-                  signal: AbortSignal.timeout(2200),
-                });
+          const repoJson = (await repoRes.json()) as {
+            description?: string;
+            language?: string;
+            default_branch?: string;
+          };
+          githubAccessible = true;
+          const defaultBranch = String(repoJson.default_branch || 'main').replace(/[^a-zA-Z0-9._/-]/g, '');
+          repoMetadataSummary = `Primary language: ${repoJson.language || 'Unknown'}; Default branch: ${defaultBranch}; Description: ${String(repoJson.description || 'None').slice(0, 240)}`;
 
-                if (treeRes.ok) {
-                  const treeJson = (await treeRes.json()) as {
-                    tree?: Array<{ path?: string; type?: string; size?: number }>;
-                  };
-                  const blobs = (treeJson.tree || []).filter(
-                    (entry) => entry.type === 'blob' && typeof entry.path === 'string'
-                  );
-                  repoFileTree = blobs.map((b) => String(b.path)).slice(0, 120);
+          const treeUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(rawRepo)}/git/trees/${encodeURIComponent(defaultBranch)}?recursive=1`;
+          const treeRes = await fetch(treeUrl, {
+            headers: {
+              Accept: 'application/vnd.github+json',
+              'User-Agent': 'CareerOS-Evaluator',
+            },
+            signal: AbortSignal.timeout(1800),
+          });
 
-                  const priorityScore = (filePath: string): number => {
-                    const lower = filePath.toLowerCase();
-                    if (lower === 'readme.md') return 100;
-                    if (lower === 'package.json' || lower === 'requirements.txt' || lower === 'pyproject.toml') return 95;
-                    if (/test|spec/i.test(lower) && TEXT_EXTS.some((ext) => lower.endsWith(ext))) return 90;
-                    if (/^(src\/)?(app|main|index|server)\.(ts|tsx|js|jsx|py)$/i.test(lower)) return 88;
-                    if (TEXT_EXTS.some((ext) => lower.endsWith(ext)) && !lower.includes('lock') && !lower.startsWith('dist/')) return 70;
-                    return 0;
-                  };
+          if (treeRes.ok) {
+            const treeJson = (await treeRes.json()) as {
+              tree?: Array<{ path?: string; type?: string; size?: number }>;
+            };
+            const blobs = (treeJson.tree || []).filter(
+              (entry) => entry.type === 'blob' && typeof entry.path === 'string'
+            );
+            repoFileTree = blobs.map((b) => String(b.path)).slice(0, 120);
 
-                  const selectedPaths = blobs
-                    .filter((b) => (b.size || 0) <= 45000 && priorityScore(b.path!) > 0)
-                    .sort((a, b) => priorityScore(b.path!) - priorityScore(a.path!))
-                    .slice(0, 6)
-                    .map((b) => b.path!);
+            const priorityScore = (filePath: string): number => {
+              const lower = filePath.toLowerCase();
+              if (lower === 'readme.md') return 100;
+              if (lower === 'package.json' || lower === 'requirements.txt' || lower === 'pyproject.toml') return 95;
+              if (/test|spec/i.test(lower) && TEXT_EXTS.some((ext) => lower.endsWith(ext))) return 90;
+              if (/^(src\/)?(app|main|index|server)\.(ts|tsx|js|jsx|py)$/i.test(lower)) return 88;
+              if (TEXT_EXTS.some((ext) => lower.endsWith(ext)) && !lower.includes('lock') && !lower.startsWith('dist/')) return 70;
+              return 0;
+            };
 
-                  const rawResults = await Promise.all(
-                    selectedPaths.map(async (filePath) => {
-                      try {
-                        const encodedPath = filePath
-                          .split('/')
-                          .map((seg) => encodeURIComponent(seg))
-                          .join('/');
-                        const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(rawRepo)}/${encodeURIComponent(defaultBranch)}/${encodedPath}`;
-                        const fileRes = await fetch(rawUrl, {
-                          headers: { 'User-Agent': 'CareerOS-Evaluator' },
-                          signal: AbortSignal.timeout(1800),
-                        });
-                        if (!fileRes.ok) return null;
-                        const text = (await fileRes.text()).slice(0, 9000);
-                        return { path: filePath, text };
-                      } catch {
-                        return null;
-                      }
-                    })
-                  );
+            const selectedPaths = blobs
+              .filter((b) => (b.size || 0) <= 45000 && priorityScore(b.path!) > 0)
+              .sort((a, b) => priorityScore(b.path!) - priorityScore(a.path!))
+              .slice(0, 6)
+              .map((b) => b.path!);
 
-                  for (const item of rawResults) {
-                    if (!item || totalInspectedBytes >= MAX_TOTAL_SOURCE_BYTES) continue;
-                    const bytes = Buffer.byteLength(item.text, 'utf8');
-                    inspectedFiles.push({
-                      path: item.path,
-                      source: 'github',
-                      content: item.text,
-                      bytes,
-                    });
-                    totalInspectedBytes += bytes;
-                  }
+            const rawResults = await Promise.all(
+              selectedPaths.map(async (filePath) => {
+                try {
+                  const encodedPath = filePath
+                    .split('/')
+                    .map((seg) => encodeURIComponent(seg))
+                    .join('/');
+                  const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(owner)}/${encodeURIComponent(rawRepo)}/${encodeURIComponent(defaultBranch)}/${encodedPath}`;
+                  const fileRes = await fetch(rawUrl, {
+                    headers: { 'User-Agent': 'CareerOS-Evaluator' },
+                    signal: AbortSignal.timeout(1500),
+                  });
+                  if (!fileRes.ok) return null;
+                  const text = (await fileRes.text()).slice(0, 9000);
+                  return { path: filePath, text };
+                } catch {
+                  return null;
                 }
+              })
+            );
 
-                githubNote = `Public GitHub repository verified (${repoFileTree.length} files indexed, ${inspectedFiles.filter((f) => f.source === 'github').length} key files inspected).`;
-              }
+            for (const item of rawResults) {
+              if (!item || totalInspectedBytes >= MAX_TOTAL_SOURCE_BYTES) continue;
+              const bytes = Buffer.byteLength(item.text, 'utf8');
+              inspectedFiles.push({
+                path: item.path,
+                source: 'github',
+                content: item.text,
+                bytes,
+              });
+              totalInspectedBytes += bytes;
             }
           }
+
+          githubNote = `Public GitHub repository verified (${repoFileTree.length} files indexed, ${inspectedFiles.filter((f) => f.source === 'github').length} key files inspected).`;
         } catch (repoErr) {
           githubNote = `Unable to fetch GitHub repository details: ${repoErr instanceof Error ? repoErr.message : 'network timeout'}.`;
         }
-      }
+      };
+
+      const checkLiveDemoPromise = (async () => {
+        if (!safeDemoUrl) return null;
+        if (!isSafePublicUrl(safeDemoUrl)) {
+          return {
+            name: 'Live Demo URL Reachability',
+            category: 'Deployment Verification',
+            executed: false,
+            status: 'not_executed' as const,
+            details: 'Live demo URL skipped because it is not a valid public HTTPS endpoint.',
+          };
+        }
+        const startedAt = Date.now();
+        try {
+          let demoRes = await fetch(safeDemoUrl, {
+            method: 'HEAD',
+            redirect: 'follow',
+            signal: AbortSignal.timeout(1500),
+          });
+          if (demoRes.status === 405 || demoRes.status === 403) {
+            demoRes = await fetch(safeDemoUrl, {
+              method: 'GET',
+              redirect: 'follow',
+              signal: AbortSignal.timeout(1500),
+            });
+            try {
+              await demoRes.body?.cancel();
+            } catch {
+              // ignore cancel errors
+            }
+          }
+          const ms = Date.now() - startedAt;
+          const ok = demoRes.status >= 200 && demoRes.status < 400;
+          return {
+            name: 'Live Demo URL Reachability',
+            category: 'Deployment Verification',
+            executed: true,
+            status: (ok ? 'passed' : 'warning') as 'passed' | 'warning',
+            details: `Executed live HTTPS request to demo URL: HTTP ${demoRes.status} (${ms}ms).`,
+          };
+        } catch (demoErr) {
+          return {
+            name: 'Live Demo URL Reachability',
+            category: 'Deployment Verification',
+            executed: true,
+            status: 'failed' as const,
+            details: `Live HTTPS probe failed: ${demoErr instanceof Error ? demoErr.message : 'unreachable'}.`,
+          };
+        }
+      })();
+
+      const [, liveDemoCheckResult] = await Promise.all([fetchGitHubRepo(), checkLiveDemoPromise]);
 
       // 3. Real Objective Automated Checks (explicitly distinguishing executed vs not_executed)
       interface AutomatedCheckResult {
@@ -1067,50 +1280,9 @@ async function startServer() {
             : 'No automated test files detected in accessible paths. Runtime unit/integration tests were NOT executed.',
       });
 
-      // Check D: Live Demo URL HTTP Reachability (if provided)
-      if (safeDemoUrl) {
-        if (!isSafePublicUrl(safeDemoUrl)) {
-          automatedChecks.push({
-            name: 'Live Demo URL Reachability',
-            category: 'Deployment Verification',
-            executed: false,
-            status: 'not_executed',
-            details: 'Live demo URL skipped because it is not a valid public HTTPS endpoint.',
-          });
-        } else {
-          const startedAt = Date.now();
-          try {
-            let demoRes = await fetch(safeDemoUrl, {
-              method: 'HEAD',
-              redirect: 'follow',
-              signal: AbortSignal.timeout(1800),
-            });
-            if (demoRes.status === 405 || demoRes.status === 403) {
-              demoRes = await fetch(safeDemoUrl, {
-                method: 'GET',
-                redirect: 'follow',
-                signal: AbortSignal.timeout(1800),
-              });
-            }
-            const ms = Date.now() - startedAt;
-            const ok = demoRes.status >= 200 && demoRes.status < 400;
-            automatedChecks.push({
-              name: 'Live Demo URL Reachability',
-              category: 'Deployment Verification',
-              executed: true,
-              status: ok ? 'passed' : 'warning',
-              details: `Executed live HTTPS request to demo URL: HTTP ${demoRes.status} (${ms}ms).`,
-            });
-          } catch (demoErr) {
-            automatedChecks.push({
-              name: 'Live Demo URL Reachability',
-              category: 'Deployment Verification',
-              executed: true,
-              status: 'failed',
-              details: `Live HTTPS probe failed: ${demoErr instanceof Error ? demoErr.message : 'unreachable'}.`,
-            });
-          }
-        }
+      // Check D: Live Demo URL HTTP Reachability (already probed concurrently above)
+      if (liveDemoCheckResult) {
+        automatedChecks.push(liveDemoCheckResult);
       }
 
       // Check E: Security & Documentation Hygiene Scan
@@ -1221,12 +1393,13 @@ async function startServer() {
         .filter(Boolean)
         .join('\n');
 
-      const response = await generateContentFast((model, thinkingLevel) =>
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+      const response = await generateContentFast(
+        (model, thinkingLevel) =>
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: {
+              ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
             systemInstruction: [
               'You are a rigorous senior engineering mentor evaluating a college student project.',
               'CRITICAL HONESTY RULE: Never claim that application code was executed or that unit/integration tests were run unless automatedChecks explicitly shows executed: true with passed/failed results.',
@@ -1292,7 +1465,8 @@ async function startServer() {
               ],
             },
           },
-        })
+        }),
+        { budgetMs: 25000 }
       );
 
       const parsed = parseJsonSafe<Record<string, unknown>>(response.text || '{}', {});
@@ -1379,7 +1553,7 @@ async function startServer() {
   // ── Module 4: Verified Free Learning Resources ────────────────────────────
   app.post('/api/skills/resources', async (req, res) => {
     try {
-      const { skillName, careerTitle, skillLevel, phase } = req.body || {};
+      const { skillName, careerTitle, skillLevel, phase, forceRefresh } = req.body || {};
       if (!skillName) {
         return res.status(400).json({ error: 'Skill name is required.' });
       }
@@ -1389,6 +1563,14 @@ async function startServer() {
       const safeCareer = String(careerTitle || 'Software Engineering').slice(0, 120);
       const safeLevel = String(skillLevel || 'Beginner').slice(0, 40);
       const safePhase = String(phase || 'Core Stack').slice(0, 60);
+
+      const resourcesCacheKey = JSON.stringify([
+        'skill-resources',
+        safeSkill.toLowerCase(),
+        safeCareer.toLowerCase(),
+        safeLevel.toLowerCase(),
+        safePhase.toLowerCase(),
+      ]);
 
       const KNOWN_EDU_DOMAINS = [
         'nptel.ac.in',
@@ -1474,8 +1656,12 @@ async function startServer() {
         }
       };
 
-      const verifyLiveUrl = async (urlStr: string): Promise<boolean> => {
-        if (!isSafePublicUrl(urlStr)) return false;
+      const verifyLiveUrl = async (
+        urlStr: string
+      ): Promise<{ alive: boolean; explicitDead: boolean; finalUrl: string }> => {
+        if (!isSafePublicUrl(urlStr)) {
+          return { alive: false, explicitDead: true, finalUrl: urlStr };
+        }
         const knownEdu = isKnownEduHost(urlStr);
         const headers = {
           'User-Agent': 'Mozilla/5.0 (compatible; CareerOS/1.0)',
@@ -1486,32 +1672,55 @@ async function startServer() {
             method: 'HEAD',
             headers,
             redirect: 'follow',
-            signal: AbortSignal.timeout(900),
+            signal: AbortSignal.timeout(1200),
           });
-          if (headRes.status >= 200 && headRes.status < 400) return true;
-          if (
-            knownEdu &&
-            (headRes.status === 401 ||
-              headRes.status === 403 ||
-              headRes.status === 405 ||
-              headRes.status === 429)
-          ) {
-            return true;
+          const resolvedHeadUrl =
+            headRes.url && isSafePublicUrl(headRes.url) ? headRes.url : urlStr;
+          if (headRes.status >= 200 && headRes.status < 400) {
+            return { alive: true, explicitDead: false, finalUrl: resolvedHeadUrl };
           }
-          if (headRes.status === 403 || headRes.status === 405 || headRes.status === 429) {
+          if (knownEdu) {
+            if (headRes.status === 404 || headRes.status === 410) {
+              return { alive: false, explicitDead: true, finalUrl: urlStr };
+            }
+            return { alive: true, explicitDead: false, finalUrl: resolvedHeadUrl };
+          }
+          if (
+            headRes.status === 401 ||
+            headRes.status === 403 ||
+            headRes.status === 405 ||
+            headRes.status === 429
+          ) {
             const getRes = await fetch(urlStr, {
               method: 'GET',
-              headers,
+              headers: {
+                ...headers,
+                Range: 'bytes=0-1024',
+              },
               redirect: 'follow',
-              signal: AbortSignal.timeout(900),
+              signal: AbortSignal.timeout(1200),
             });
-            if (getRes.status >= 200 && getRes.status < 400) return true;
-            if (getRes.status === 403 || getRes.status === 429) return true;
-            return false;
+            try {
+              await getRes.body?.cancel();
+            } catch {
+              // ignore stream cancel errors
+            }
+            const resolvedGetUrl =
+              getRes.url && isSafePublicUrl(getRes.url) ? getRes.url : urlStr;
+            if (getRes.status >= 200 && getRes.status < 400) {
+              return { alive: true, explicitDead: false, finalUrl: resolvedGetUrl };
+            }
+            if (getRes.status === 401 || getRes.status === 403 || getRes.status === 429) {
+              return { alive: true, explicitDead: false, finalUrl: resolvedGetUrl };
+            }
+            if (getRes.status === 404 || getRes.status === 410) {
+              return { alive: false, explicitDead: true, finalUrl: urlStr };
+            }
+            return { alive: false, explicitDead: false, finalUrl: urlStr };
           }
-          return false;
+          return { alive: false, explicitDead: headRes.status === 404 || headRes.status === 410, finalUrl: urlStr };
         } catch {
-          return knownEdu;
+          return { alive: knownEdu, explicitDead: false, finalUrl: urlStr };
         }
       };
 
@@ -1523,187 +1732,413 @@ async function startServer() {
         'Article',
       ]);
 
-      // Attempt 1: Try Google Search Grounding once if not on cooldown
-      let groundedModeSucceeded = false;
-      let studySummary = '';
-      let resources: Array<{
+      type ResourceItem = {
         title: string;
         url: string;
         provider: string;
         type: string;
         isFree: boolean;
         description: string;
-      }> = [];
-      let groundingSources: Array<{ title: string; url: string }> = [];
+      };
 
-      const routeStartedAt = Date.now();
-      const primaryCooldown = modelQuotaCooldownUntil.get(PRIMARY_MODEL) || 0;
-      if (Date.now() >= searchGroundingCooldownUntil && Date.now() >= primaryCooldown) {
-        try {
-          const searchResponse = await withTimeout(
-            ai.models.generateContent({
-              model: PRIMARY_MODEL,
-              contents: [
-                `Find 5 FREE, active online learning resources for a college student learning "${safeSkill}" for "${safeCareer}" (${safeLevel} level, ${safePhase} stage).`,
-                `Prioritize NPTEL (nptel.ac.in), YouTube full courses, official documentation (MDN, React.dev, Python.org, PyTorch.org), freeCodeCamp, The Odin Project, Kaggle Learn, and roadmap.sh.`,
-                `Include direct https:// links found via search and a concise 2-3 sentence study strategy.`,
-              ].join('\n'),
-              config: {
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                tools: [{ googleSearch: {} }],
-                systemInstruction:
-                  'Recommend only real, free educational resources found via Google Search. Never invent URLs.',
-              },
-            }),
-            3000,
-            'Google Search grounding'
-          );
+      const normalizeResourceList = async (
+        candidateItems: Array<Record<string, unknown>>
+      ): Promise<ResourceItem[]> => {
+        const seen = new Set<string>();
+        const uniqueCandidates: Array<{
+          title: string;
+          url: string;
+          provider: string;
+          type: string;
+          isFree: boolean;
+          description: string;
+        }> = [];
 
-          const rawSearchText = (searchResponse.text || '').trim();
-          const rawChunks = searchResponse.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-          const seenUrls = new Set<string>();
-
-          for (const chunk of rawChunks) {
-            const uri = chunk?.web?.uri;
-            const title = chunk?.web?.title;
-            if (uri && isSafePublicUrl(uri) && !seenUrls.has(uri)) {
-              seenUrls.add(uri);
-              groundingSources.push({
-                title: String(title || 'Verified Resource').slice(0, 140),
-                url: uri,
-              });
-            }
-          }
-
-          const textUrlMatches = rawSearchText.match(/https?:\/\/[^\s)>\]]+/g) || [];
-          for (const rawUrl of textUrlMatches) {
-            const cleanedUrl = rawUrl.replace(/[.,;:'"]+$/, '');
-            if (isSafePublicUrl(cleanedUrl) && !seenUrls.has(cleanedUrl)) {
-              seenUrls.add(cleanedUrl);
-              groundingSources.push({
-                title: new URL(cleanedUrl).hostname.replace(/^www\./, ''),
-                url: cleanedUrl,
-              });
-            }
-          }
-
-          if (groundingSources.length > 0) {
-            groundedModeSucceeded = true;
-            studySummary = rawSearchText.slice(0, 2000);
-            resources = groundingSources.slice(0, 10).map((src) => ({
-              title: src.title,
-              url: src.url,
-              provider: isKnownEduHost(src.url)
-                ? new URL(src.url).hostname.replace(/^www\./, '')
-                : 'Web Resource',
-              type: 'Course',
-              isFree: true,
-              description: `Verified search result for ${safeSkill}.`,
-            }));
-          }
-        } catch (searchErr) {
-          const errMsg = searchErr instanceof Error ? searchErr.message : String(searchErr);
-          if (isDailyQuotaError(searchErr)) {
-            searchGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
-          } else {
-            // Brief cooldown on transient 503/timeout so repeated skill clicks stay responsive
-            searchGroundingCooldownUntil = Date.now() + 60 * 1000;
-          }
-          console.warn('Search grounding unavailable, using fast verified mode:', errMsg.slice(0, 180));
+        for (const rawItem of candidateItems.slice(0, 10)) {
+          const url = String(rawItem?.url || '').trim();
+          if (!isSafePublicUrl(url)) continue;
+          const dedupeKey = url.replace(/\/+$/, '').toLowerCase();
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          uniqueCandidates.push({
+            title: String(rawItem.title || 'Learning Resource').slice(0, 140),
+            url,
+            provider: String(rawItem.provider || 'Educational Portal').slice(0, 60),
+            type: validTypes.has(String(rawItem.type)) ? String(rawItem.type) : 'Course',
+            isFree: rawItem.isFree !== false,
+            description: String(rawItem.description || '').slice(0, 400),
+          });
         }
-      }
 
-      // Attempt 2 (Quota-Safe Single-Call Gemini + Fast Live HTTP URL Verification)
-      if (!groundedModeSucceeded) {
-        const directPrompt = [
-          `Curate 5 real, FREE learning resources for "${safeSkill}" (${safeCareer}, ${safeLevel}).`,
-          `Prioritize NPTEL (https://nptel.ac.in/courses), YouTube edu channels (https://www.youtube.com/@freecodecamp, https://www.youtube.com/@cs50, https://www.youtube.com/@TraversyMedia), official docs (developer.mozilla.org, react.dev/learn, docs.python.org/3/tutorial/, pytorch.org/tutorials/, typescriptlang.org/docs/), and freeCodeCamp/The Odin Project/Kaggle/roadmap.sh.`,
-          `Only output real canonical URLs you are 100% certain exist. Keep studySummary to 2 sentences and each description to 1 sentence.`,
-        ].join('\n');
-
-        const remainingAiBudget = Math.max(5000, 10000 - (Date.now() - routeStartedAt));
-        const directResponse = await generateContentFast(
-          (model, thinkingLevel) =>
-            ai.models.generateContent({
-              model,
-              contents: directPrompt,
-              config: {
-                ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
-                systemInstruction:
-                  'You are an academic librarian. Only cite real, canonical, free educational URLs on well-known platforms. Never fabricate URLs or video IDs.',
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    studySummary: {
-                      type: Type.STRING,
-                      description: 'Concise 2-3 sentence study strategy for mastering this skill using free resources',
-                    },
-                    resources: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        properties: {
-                          title: { type: Type.STRING },
-                          url: { type: Type.STRING, description: 'Full https:// URL to the real free platform or documentation page' },
-                          provider: { type: Type.STRING, description: 'e.g. NPTEL, YouTube, Official Docs, freeCodeCamp, Kaggle' },
-                          type: {
-                            type: Type.STRING,
-                            description: 'One of: Course, Video Lecture, Documentation, Interactive Practice, Article',
-                          },
-                          isFree: { type: Type.BOOLEAN },
-                          description: { type: Type.STRING, description: '1-2 sentences on what the student learns here' },
-                        },
-                        required: ['title', 'url', 'provider', 'type', 'isFree', 'description'],
-                      },
-                    },
-                  },
-                  required: ['studySummary', 'resources'],
-                },
-              },
-            }),
-          remainingAiBudget
-        );
-
-        const parsed = parseJsonSafe<Record<string, unknown>>(directResponse.text || '{}', {});
-        studySummary = String(parsed.studySummary || '').slice(0, 3500);
-
-        const candidateItems = Array.isArray(parsed.resources) ? parsed.resources : [];
         const checked = await Promise.all(
-          candidateItems.slice(0, 8).map(async (rawItem: Record<string, unknown>) => {
-            const url = String(rawItem?.url || '').trim();
-            if (!isSafePublicUrl(url)) return null;
-            const alive = await verifyLiveUrl(url);
-            if (!alive) return null;
-            const typeVal = validTypes.has(String(rawItem.type))
-              ? String(rawItem.type)
-              : 'Course';
-            return {
-              title: String(rawItem.title || 'Learning Resource').slice(0, 140),
-              url,
-              provider: String(rawItem.provider || 'Educational Portal').slice(0, 60),
-              type: typeVal,
-              isFree: rawItem.isFree !== false,
-              description: String(rawItem.description || '').slice(0, 400),
-            };
+          uniqueCandidates.map(async (item) => {
+            const check = await verifyLiveUrl(item.url);
+            return { item, check };
           })
         );
 
-        resources = checked.filter((item): item is NonNullable<typeof item> => item !== null);
-        groundingSources = resources.map((r) => ({ title: r.title, url: r.url }));
+        const aliveItems = checked
+          .filter((c) => c.check.alive)
+          .map((c) => ({
+            ...c.item,
+            url: c.check.finalUrl || c.item.url,
+          }));
+
+        if (aliveItems.length > 0) {
+          return aliveItems;
+        }
+
+        // Fallback if container network blocked probes but URLs are valid non-404 public HTTPS links
+        return checked
+          .filter((c) => !c.check.explicitDead)
+          .map((c) => c.item);
+      };
+
+      const { data: payload, cacheStatus } = await runWithResponseCache(
+        resourcesCacheKey,
+        Boolean(forceRefresh),
+        async () => {
+          // Attempt 1: Try Google Search Grounding (with JSON output instructions) if not on cooldown
+          let groundedModeSucceeded = false;
+          let studySummary = '';
+          let resources: ResourceItem[] = [];
+          let groundingSources: Array<{ title: string; url: string }> = [];
+
+          const routeStartedAt = Date.now();
+          const primaryCooldown = modelQuotaCooldownUntil.get(PRIMARY_MODEL) || 0;
+          const primaryTransientCooldown = modelTransientCooldownUntil.get(PRIMARY_MODEL) || 0;
+          if (
+            Date.now() >= searchGroundingCooldownUntil &&
+            Date.now() >= primaryCooldown &&
+            Date.now() >= primaryTransientCooldown
+          ) {
+            try {
+              const searchResponse = await withTimeout(
+                ai.models.generateContent({
+                  model: PRIMARY_MODEL,
+                  contents: [
+                    `Find 5 FREE, active online learning resources for a college student learning "${safeSkill}" for "${safeCareer}" (${safeLevel} level, ${safePhase} stage).`,
+                    `Prioritize NPTEL (nptel.ac.in), YouTube full courses, official documentation (MDN, React.dev, Python.org, PyTorch.org, TypeScript docs), freeCodeCamp, The Odin Project, Kaggle Learn, and roadmap.sh.`,
+                    `Return ONLY a valid JSON object (no markdown fences) with keys:`,
+                    `- "studySummary": concise 2-3 sentence study strategy`,
+                    `- "resources": array of 5 objects with { "title", "url", "provider", "type" ("Course" | "Video Lecture" | "Documentation" | "Interactive Practice" | "Article"), "isFree": true, "description": "1 sentence" }.`,
+                    `Use direct https:// URLs found via search. Never invent URLs.`,
+                  ].join('\n'),
+                  config: {
+                    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                    tools: [{ googleSearch: {} }],
+                    systemInstruction:
+                      'Recommend only real, free educational resources found via Google Search. Respond strictly with valid JSON matching the requested shape.',
+                  },
+                }),
+                5500,
+                'Google Search grounding'
+              );
+
+              const rawSearchText = (searchResponse.text || '').trim();
+              const rawChunks = searchResponse.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+              const seenSourceUrls = new Set<string>();
+
+              for (const chunk of rawChunks) {
+                const uri = chunk?.web?.uri;
+                const title = chunk?.web?.title;
+                if (uri && isSafePublicUrl(uri) && !seenSourceUrls.has(uri)) {
+                  seenSourceUrls.add(uri);
+                  groundingSources.push({
+                    title: String(title || 'Verified Search Source').slice(0, 140),
+                    url: uri,
+                  });
+                }
+              }
+
+              const parsedSearch = parseJsonSafe<{
+                studySummary?: string;
+                resources?: Array<Record<string, unknown>>;
+              }>(rawSearchText, {});
+
+              if (Array.isArray(parsedSearch.resources) && parsedSearch.resources.length > 0) {
+                const verifiedFromSearch = await normalizeResourceList(parsedSearch.resources);
+                if (verifiedFromSearch.length > 0) {
+                  groundedModeSucceeded = true;
+                  studySummary = String(parsedSearch.studySummary || '').trim().slice(0, 3500);
+                  resources = verifiedFromSearch;
+                  if (groundingSources.length === 0) {
+                    groundingSources = resources.map((r) => ({ title: r.title, url: r.url }));
+                  }
+                }
+              }
+
+              if (!groundedModeSucceeded) {
+                const mdLinkRegex = /\[([^\]]{3,120})\]\((https?:\/\/[^\s)]+)\)/g;
+                const extractedFromText: Array<Record<string, unknown>> = [];
+                let match: RegExpExecArray | null;
+                while ((match = mdLinkRegex.exec(rawSearchText)) !== null) {
+                  const title = match[1].trim();
+                  const url = match[2].replace(/[.,;:'"]+$/, '');
+                  if (isSafePublicUrl(url)) {
+                    extractedFromText.push({
+                      title,
+                      url,
+                      provider: new URL(url).hostname.replace(/^www\./, ''),
+                      type: 'Course',
+                      isFree: true,
+                      description: `Recommended free resource for ${safeSkill}.`,
+                    });
+                  }
+                }
+                if (extractedFromText.length === 0) {
+                  const textUrlMatches = rawSearchText.match(/https?:\/\/[^\s)>\]]+/g) || [];
+                  for (const rawUrl of textUrlMatches) {
+                    const cleanedUrl = rawUrl.replace(/[.,;:'"]+$/, '');
+                    if (isSafePublicUrl(cleanedUrl)) {
+                      const host = new URL(cleanedUrl).hostname.replace(/^www\./, '');
+                      extractedFromText.push({
+                        title: `${safeSkill} Guide (${host})`,
+                        url: cleanedUrl,
+                        provider: host,
+                        type: 'Course',
+                        isFree: true,
+                        description: `Search-grounded learning resource for ${safeSkill}.`,
+                      });
+                    }
+                  }
+                }
+
+                if (extractedFromText.length > 0) {
+                  const verifiedTextLinks = await normalizeResourceList(extractedFromText);
+                  if (verifiedTextLinks.length > 0) {
+                    groundedModeSucceeded = true;
+                    studySummary = rawSearchText.replace(/```[\s\S]*?```/g, '').trim().slice(0, 2000);
+                    resources = verifiedTextLinks;
+                  }
+                }
+              }
+            } catch (searchErr) {
+              const errMsg = searchErr instanceof Error ? searchErr.message : String(searchErr);
+              if (isDailyQuotaError(searchErr)) {
+                searchGroundingCooldownUntil = Date.now() + 5 * 60 * 1000;
+                modelQuotaCooldownUntil.set(PRIMARY_MODEL, Date.now() + 5 * 60 * 1000);
+              } else {
+                searchGroundingCooldownUntil = Date.now() + 60 * 1000;
+                if (isTransientError(searchErr)) {
+                  modelTransientCooldownUntil.set(PRIMARY_MODEL, Date.now() + 45 * 1000);
+                }
+              }
+              console.warn('Search grounding unavailable, using fast verified mode:', errMsg.slice(0, 180));
+            }
+          }
+
+          // Attempt 2 (Structured Gemini JSON + Live HTTP URL Verification)
+          if (!groundedModeSucceeded) {
+            const directPrompt = [
+              `Curate 5 real, FREE learning resources for "${safeSkill}" (${safeCareer}, ${safeLevel} level, ${safePhase} stage).`,
+              `Prioritize NPTEL (https://nptel.ac.in/courses), YouTube edu channels (https://www.youtube.com/@freecodecamp, https://www.youtube.com/@cs50, https://www.youtube.com/@TraversyMedia), official docs (developer.mozilla.org, react.dev/learn, docs.python.org/3/tutorial/, pytorch.org/tutorials/, typescriptlang.org/docs/), and freeCodeCamp/The Odin Project/Kaggle/roadmap.sh.`,
+              `Only output real canonical URLs you are 100% certain exist. Keep studySummary to 2-3 sentences and each description to 1 sentence.`,
+            ].join('\n');
+
+            const remainingAiBudget = Math.max(8000, 15000 - (Date.now() - routeStartedAt));
+            const directResponse = await generateContentFast(
+              (model, thinkingLevel) =>
+                ai.models.generateContent({
+                  model,
+                  contents: directPrompt,
+                  config: {
+                    ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+                    systemInstruction:
+                      'You are an academic librarian. Only cite real, canonical, free educational URLs on well-known platforms. Never fabricate URLs or video IDs.',
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        studySummary: {
+                          type: Type.STRING,
+                          description: 'Concise 2-3 sentence study strategy for mastering this skill using free resources',
+                        },
+                        resources: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              title: { type: Type.STRING },
+                              url: { type: Type.STRING, description: 'Full https:// URL to the real free platform or documentation page' },
+                              provider: { type: Type.STRING, description: 'e.g. NPTEL, YouTube, Official Docs, freeCodeCamp, Kaggle' },
+                              type: {
+                                type: Type.STRING,
+                                description: 'One of: Course, Video Lecture, Documentation, Interactive Practice, Article',
+                              },
+                              isFree: { type: Type.BOOLEAN },
+                              description: { type: Type.STRING, description: '1-2 sentences on what the student learns here' },
+                            },
+                            required: ['title', 'url', 'provider', 'type', 'isFree', 'description'],
+                          },
+                        },
+                      },
+                      required: ['studySummary', 'resources'],
+                    },
+                  },
+                }),
+              { budgetMs: remainingAiBudget, preferFastModel: true }
+            );
+
+            const parsed = parseJsonSafe<Record<string, unknown>>(directResponse.text || '{}', {});
+            studySummary = String(parsed.studySummary || '').trim().slice(0, 3500);
+
+            const candidateItems = Array.isArray(parsed.resources)
+              ? (parsed.resources as Array<Record<string, unknown>>)
+              : [];
+            resources = await normalizeResourceList(candidateItems);
+            if (groundingSources.length === 0) {
+              groundingSources = resources.map((r) => ({ title: r.title, url: r.url }));
+            }
+          }
+
+          if (resources.length === 0) {
+            const emptyErr = new Error('Could not find valid free resource links for this skill. Please click Retry Search.') as Error & { status?: number };
+            emptyErr.status = 502;
+            throw emptyErr;
+          }
+
+          return {
+            studySummary: studySummary || `Recommended free study path and references for ${safeSkill}.`,
+            resources: resources.slice(0, 12),
+            groundingSources: groundingSources.slice(0, 12),
+          };
+        }
+      );
+
+      res.setHeader('X-Cache', cacheStatus);
+      return res.json(payload);
+    } catch (error) {
+      const { status, message } = formatGeminiError(error);
+      return res.status(status).json({ error: message });
+    }
+  });
+
+  // ── Module 4b: Skill Interview & Concept Practice Questions ───────────────
+  app.post('/api/skills/practice', async (req, res) => {
+    try {
+      const { skillName, careerTitle, skillLevel, phase, forceRefresh } = req.body || {};
+      if (!skillName) {
+        return res.status(400).json({ error: 'skillName is required.' });
       }
 
-      if (resources.length === 0) {
-        return res.status(502).json({
-          error: 'Could not verify live resource links for this skill. Please try again.',
-        });
-      }
+      const ai = getGeminiClient();
+      const safeSkill = String(skillName).slice(0, 120);
+      const safeCareer = String(careerTitle || 'Software Engineering').slice(0, 120);
+      const safeLevel = String(skillLevel || 'Beginner').slice(0, 40);
+      const safePhase = String(phase || 'Core Stack').slice(0, 50);
 
-      return res.json({
-        studySummary: studySummary || `Recommended free study path and references for ${safeSkill}.`,
-        resources: resources.slice(0, 12),
-        groundingSources: groundingSources.slice(0, 12),
-      });
+      const practiceCacheKey = JSON.stringify([
+        'skill-practice',
+        safeSkill.toLowerCase(),
+        safeCareer.toLowerCase(),
+        safeLevel.toLowerCase(),
+        safePhase.toLowerCase(),
+      ]);
+
+      const { data: questions, cacheStatus } = await runWithResponseCache(
+        practiceCacheKey,
+        Boolean(forceRefresh),
+        async () => {
+          const prompt = [
+            `Create 4 realistic college-internship technical interview & concept check questions for "${safeSkill}" tailored to a "${safeCareer}" candidate (${safeLevel} level, ${safePhase} phase).`,
+            `Mix Core fundamentals, Applied coding/debugging reasoning, and Scenario design questions.`,
+            `For each question, provide a concise modelAnswer (2-4 crisp sentences) and 2-3 high-signal talkingPoints.`,
+          ].join('\n');
+
+          const response = await generateContentFast(
+            (model, thinkingLevel) =>
+              ai.models.generateContent({
+                model,
+                contents: prompt,
+                config: {
+                  ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+                  systemInstruction:
+                    'You are a technical interviewer mentoring college students. Ask clear, practical questions with concise, accurate answers.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      questions: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            id: { type: Type.STRING },
+                            question: { type: Type.STRING },
+                            difficulty: {
+                              type: Type.STRING,
+                              description: 'One of: Core, Applied, Scenario',
+                            },
+                            conceptTested: { type: Type.STRING },
+                            modelAnswer: { type: Type.STRING },
+                            talkingPoints: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                            },
+                          },
+                          required: [
+                            'id',
+                            'question',
+                            'difficulty',
+                            'conceptTested',
+                            'modelAnswer',
+                            'talkingPoints',
+                          ],
+                        },
+                      },
+                    },
+                    required: ['questions'],
+                  },
+                },
+              }),
+            { budgetMs: 18000, preferFastModel: true }
+          );
+
+          const parsed = parseJsonSafe<{ questions?: Array<Record<string, unknown>> }>(
+            response.text || '{}',
+            { questions: [] }
+          );
+          const rawQuestions = Array.isArray(parsed.questions) ? parsed.questions : [];
+          if (rawQuestions.length === 0) {
+            const emptyErr = new Error('Gemini returned an empty practice question set. Please retry.') as Error & { status?: number };
+            emptyErr.status = 502;
+            throw emptyErr;
+          }
+
+          const mapped = rawQuestions.slice(0, 6).map((q, idx) => {
+            const diff =
+              q.difficulty === 'Core' || q.difficulty === 'Applied' || q.difficulty === 'Scenario'
+                ? q.difficulty
+                : idx === 0
+                  ? 'Core'
+                  : idx < 3
+                    ? 'Applied'
+                    : 'Scenario';
+            return {
+              id: sanitizeSlug(String(q.id || `q-${idx + 1}`), 'practice', idx),
+              question: String(q.question || '').trim().slice(0, 600),
+              difficulty: diff,
+              conceptTested: String(q.conceptTested || safeSkill).trim().slice(0, 120),
+              modelAnswer: String(q.modelAnswer || '').trim().slice(0, 1200),
+              talkingPoints: Array.isArray(q.talkingPoints)
+                ? q.talkingPoints.map((t) => String(t || '').trim().slice(0, 220)).filter(Boolean).slice(0, 4)
+                : [],
+            };
+          }).filter((q) => q.question && q.modelAnswer);
+
+          if (mapped.length === 0) {
+            const parseErr = new Error('Unable to parse practice questions. Please retry.') as Error & { status?: number };
+            parseErr.status = 502;
+            throw parseErr;
+          }
+
+          return mapped;
+        }
+      );
+
+      res.setHeader('X-Cache', cacheStatus);
+      return res.json({ questions });
     } catch (error) {
       const { status, message } = formatGeminiError(error);
       return res.status(status).json({ error: message });
@@ -1746,9 +2181,12 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`CareerOS server listening on http://0.0.0.0:${PORT}`);
   });
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+  server.requestTimeout = 35000;
 }
 
 startServer().catch((err) => {

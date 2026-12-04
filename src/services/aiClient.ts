@@ -7,6 +7,7 @@ import type {
   ProjectSuggestion,
   RoadmapPhase,
   RoadmapSkill,
+  SkillPracticeQuestion,
   StudentProfile,
   StudentProjectWorkspace,
 } from '../types/career';
@@ -32,7 +33,7 @@ async function postJson<T>(
     const timer = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 16000);
+    }, 22000);
 
     try {
       const response = await fetch(url, {
@@ -56,9 +57,9 @@ async function postJson<T>(
             ? 'The server took too long to respond or restarted. Please click Retry.'
             : 'Unable to parse server response. Please retry.'
         );
-        if (attempt === 0 && !externalSignal?.aborted) {
+        if (attempt === 0 && !externalSignal?.aborted && response.status === 502) {
           lastError = err;
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 250));
           continue;
         }
         throw err;
@@ -72,12 +73,12 @@ async function postJson<T>(
           : `Request failed with status ${response.status}`;
         if (
           !hasStructuredError &&
-          (response.status === 502 || response.status === 504) &&
+          response.status === 502 &&
           attempt === 0 &&
           !externalSignal?.aborted
         ) {
           lastError = new Error(msg);
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 250));
           continue;
         }
         throw new Error(msg);
@@ -90,16 +91,13 @@ async function postJson<T>(
       if (err instanceof DOMException && err.name === 'AbortError') {
         lastError = new Error(
           timedOut
-            ? 'Request timed out. Please try again.'
+            ? 'Request timed out. Please click Retry.'
             : 'Request was cancelled.'
         );
       } else if (err instanceof Error) {
         lastError = err;
       } else {
         lastError = new Error('Network error communicating with server.');
-      }
-      if (attempt === 0 && lastError.message.includes('restarted')) {
-        continue;
       }
       throw lastError;
     } finally {
@@ -111,10 +109,35 @@ async function postJson<T>(
   throw lastError || new Error('Request failed. Please retry.');
 }
 
+const inFlightRequests = new Map<string, Promise<unknown>>();
+
+function dedupedPostJson<T>(
+  url: string,
+  body: unknown,
+  externalSignal?: AbortSignal
+): Promise<T> {
+  if (externalSignal) {
+    return postJson<T>(url, body, externalSignal);
+  }
+  const key = `${url}:${JSON.stringify(body)}`;
+  const existing = inFlightRequests.get(key) as Promise<T> | undefined;
+  if (existing) {
+    return existing;
+  }
+  const promise = postJson<T>(url, body).finally(() => {
+    if (inFlightRequests.get(key) === promise) {
+      inFlightRequests.delete(key);
+    }
+  });
+  inFlightRequests.set(key, promise);
+  return promise;
+}
+
 export async function fetchCareerSuggestions(
-  profile: StudentProfile
+  profile: StudentProfile,
+  forceRefresh = false
 ): Promise<CareerSuggestion[]> {
-  const data = await postJson<{ suggestions?: CareerSuggestion[] }>('/api/careers/suggest', {
+  const data = await dedupedPostJson<{ suggestions?: CareerSuggestion[] }>('/api/careers/suggest', {
     name: profile.name || 'Student',
     yearOfStudy: profile.yearOfStudy || '2nd Year',
     branch: profile.branch || 'General',
@@ -122,6 +145,7 @@ export async function fetchCareerSuggestions(
     currentSkills: Array.isArray(profile.currentSkills) ? profile.currentSkills : [],
     areasOfInterest: Array.isArray(profile.areasOfInterest) ? profile.areasOfInterest : [],
     careerInterests: Array.isArray(profile.careerInterests) ? profile.careerInterests : [],
+    forceRefresh,
   });
   if (!Array.isArray(data?.suggestions) || data.suggestions.length === 0) {
     throw new Error('Career suggestions response was empty. Please click Retry.');
@@ -136,7 +160,7 @@ export async function generateCareerRoadmap(
   summary: string;
   skills: Array<Omit<RoadmapSkill, 'studentId' | 'planId' | 'createdAt' | 'updatedAt'>>;
 }> {
-  const data = await postJson<{
+  const data = await dedupedPostJson<{
     summary?: string;
     skills?: Array<Omit<RoadmapSkill, 'studentId' | 'planId' | 'createdAt' | 'updatedAt'>>;
   }>('/api/roadmap/generate', {
@@ -175,6 +199,7 @@ export async function fetchSkillResources(
     careerTitle: string;
     skillLevel: string;
     phase: RoadmapPhase;
+    forceRefresh?: boolean;
   },
   signal?: AbortSignal
 ): Promise<{
@@ -182,7 +207,7 @@ export async function fetchSkillResources(
   resources: LearningResource[];
   groundingSources: GroundingSource[];
 }> {
-  const data = await postJson<{
+  const data = await dedupedPostJson<{
     studySummary?: string;
     resources?: LearningResource[];
     groundingSources?: GroundingSource[];
@@ -194,14 +219,32 @@ export async function fetchSkillResources(
   };
 }
 
+export async function fetchSkillPracticeQuestions(params: {
+  skillName: string;
+  careerTitle: string;
+  skillLevel: string;
+  phase: RoadmapPhase;
+  forceRefresh?: boolean;
+}): Promise<SkillPracticeQuestion[]> {
+  const data = await dedupedPostJson<{ questions?: SkillPracticeQuestion[] }>(
+    '/api/skills/practice',
+    params
+  );
+  if (!Array.isArray(data?.questions) || data.questions.length === 0) {
+    throw new Error('Practice questions response was empty. Please click Retry.');
+  }
+  return data.questions;
+}
+
 export async function fetchProjectSuggestions(params: {
   studentProfile: StudentProfile;
   careerTitle: string;
   summary: string;
   jobDescription: string;
   skills: string[];
+  forceRefresh?: boolean;
 }): Promise<ProjectSuggestion[]> {
-  const data = await postJson<{ projects?: ProjectSuggestion[] }>('/api/projects/suggest', {
+  const data = await dedupedPostJson<{ projects?: ProjectSuggestion[] }>('/api/projects/suggest', {
     studentProfile: {
       yearOfStudy: params.studentProfile.yearOfStudy,
       branch: params.studentProfile.branch,
@@ -219,6 +262,7 @@ export async function fetchProjectSuggestions(params: {
       jobDescription: params.jobDescription,
       skills: Array.isArray(params.skills) ? params.skills : [],
     },
+    forceRefresh: Boolean(params.forceRefresh),
   });
   if (!Array.isArray(data?.projects) || data.projects.length === 0) {
     throw new Error('Project suggestions response was empty. Please retry.');

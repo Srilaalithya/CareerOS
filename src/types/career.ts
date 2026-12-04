@@ -103,6 +103,15 @@ export interface GroundingSource {
   url: string;
 }
 
+export interface SkillPracticeQuestion {
+  id: string;
+  question: string;
+  difficulty: 'Core' | 'Applied' | 'Scenario';
+  conceptTested: string;
+  modelAnswer: string;
+  talkingPoints: string[];
+}
+
 export interface SkillResourceCache {
   studentId: string;
   planId: string;

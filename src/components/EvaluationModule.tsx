@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   Clock,
+  Download,
   FileCode2,
   FolderGit2,
   History,
@@ -14,6 +15,8 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  TrendingDown,
+  TrendingUp,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -24,6 +27,8 @@ import type {
   StudentProfile,
   StudentProjectWorkspace,
 } from '../types/career';
+import { formatFirestoreErrorMessage } from '../firebase';
+import { downloadTextFile, formatFirestoreTimestamp } from '../utils/formatters';
 
 interface EvaluationModuleProps {
   profile: StudentProfile;
@@ -37,24 +42,6 @@ interface EvaluationModuleProps {
   onEvaluateSubmission: (submission: ProjectSubmissionRecord) => Promise<string>;
   onOpenSkillStudio: (skillId: string) => void;
   onGoToProjects: () => void;
-}
-
-function formatTimestamp(ts: unknown): string {
-  if (
-    ts &&
-    typeof ts === 'object' &&
-    'toDate' in ts &&
-    typeof (ts as { toDate: unknown }).toDate === 'function'
-  ) {
-    return (ts as { toDate: () => Date }).toDate().toLocaleString([], {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  }
-  return 'Just now';
 }
 
 function getScoreDescriptor(score: number): {
@@ -156,9 +143,10 @@ export const EvaluationModule: React.FC<EvaluationModuleProps> = ({
       );
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to evaluate this submission right now. Please click Retry.'
+        formatFirestoreErrorMessage(
+          err,
+          'Unable to evaluate this submission right now. Please click Retry.'
+        )
       );
     } finally {
       setEvaluating(false);
@@ -182,10 +170,82 @@ export const EvaluationModule: React.FC<EvaluationModuleProps> = ({
     return evaluations.find((e) => e.id === selectedEvaluationId) || evaluations[0];
   }, [evaluations, selectedEvaluationId]);
 
+  const previousReportForProject = useMemo(() => {
+    if (!activeReport) return null;
+    const sameProjectOthers = evaluations.filter(
+      (e) => e.id !== activeReport.id && e.projectId === activeReport.projectId
+    );
+    if (sameProjectOthers.length === 0) return null;
+
+    const priorVersionReports = sameProjectOthers
+      .filter((e) => e.submissionVersion < activeReport.submissionVersion)
+      .sort((a, b) => b.submissionVersion - a.submissionVersion);
+    if (priorVersionReports.length > 0) return priorVersionReports[0];
+
+    const activeIdx = evaluations.findIndex((e) => e.id === activeReport.id);
+    return sameProjectOthers.find((e) => evaluations.indexOf(e) > activeIdx) || null;
+  }, [evaluations, activeReport]);
+
   const selectedSubmission = useMemo(
     () => submissions.find((s) => s.id === selectedSubmissionId) || submissions[0] || null,
     [submissions, selectedSubmissionId]
   );
+
+  const handleDownloadReport = (report: ProjectEvaluationReport) => {
+    const slug = (report.projectTitle || 'project-evaluation')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+
+    const lines: string[] = [
+      `# AI Evaluation Report: ${report.projectTitle} (v${report.submissionVersion})`,
+      `**Student:** ${profile.name} (${profile.studentId}) | **Track:** ${report.careerTitle} | **Tier:** ${report.difficultyLevel}`,
+      `**Overall Score:** ${report.overallScore} / 100 | **Evaluated:** ${formatFirestoreTimestamp(report.evaluatedAt)}`,
+      '',
+      '## Executive Assessment',
+      report.executiveSummary,
+      '',
+      '## Personalized Career & Roadmap Alignment',
+      report.personalizedCareerAlignment,
+      '',
+      '## Individual Rubric Scores',
+      `- Requirement Completion: ${report.assessmentScores.requirementCompletion}/100`,
+      `- Code Organization: ${report.assessmentScores.codeOrganization}/100`,
+      `- Code Readability: ${report.assessmentScores.codeReadability}/100`,
+      `- Use of Relevant Concepts: ${report.assessmentScores.relevantConcepts}/100`,
+      `- Problem-Solving Approach: ${report.assessmentScores.problemSolvingApproach}/100`,
+      `- Objective Checks & Testability: ${report.assessmentScores.automatedVerification}/100`,
+      '',
+      '## Automated Checks & Source Verification',
+      report.sourceInspection.summary,
+      ...report.automatedChecks.map(
+        (c) => `- **${c.name}** (${c.category} · ${c.status}): ${c.details}`
+      ),
+      '',
+      '## Strengths',
+      ...(report.strengths.length > 0 ? report.strengths.map((s) => `- ${s}`) : ['- None recorded.']),
+      '',
+      '## Weaknesses',
+      ...(report.weaknesses.length > 0 ? report.weaknesses.map((w) => `- ${w}`) : ['- None recorded.']),
+      '',
+      '## Missing Requirements',
+      ...(report.missingRequirements.length > 0
+        ? report.missingRequirements.map((m) => `- ${m}`)
+        : ['- All documented requirements appear addressed.']),
+      '',
+      '## Actionable Suggestions for Improvement',
+      ...report.suggestionsForImprovement.map((s, idx) => `${idx + 1}. ${s}`),
+      '',
+      '## Recommended Topics to Revise',
+      ...(report.recommendedTopicsToRevise.length > 0
+        ? report.recommendedTopicsToRevise.map(
+            (r) => `- **${r.topic}**${r.roadmapMatch ? ` (Roadmap: ${r.roadmapMatch})` : ''}: ${r.reason}`
+          )
+        : ['- No extra revision topics flagged.']),
+    ];
+
+    downloadTextFile(`${slug || 'project'}-v${report.submissionVersion}-evaluation.md`, lines.join('\n'));
+  };
 
   const findRoadmapSkillMatch = (topicName: string, roadmapMatch?: string): RoadmapSkill | null => {
     const candidates = [roadmapMatch || '', topicName || '']
@@ -232,34 +292,40 @@ export const EvaluationModule: React.FC<EvaluationModuleProps> = ({
   const scoreRows = activeReport
     ? [
         {
-          key: 'requirementCompletion',
+          key: 'requirementCompletion' as const,
           label: 'Requirement Completion',
           score: activeReport.assessmentScores.requirementCompletion,
+          prevScore: previousReportForProject?.assessmentScores.requirementCompletion ?? null,
         },
         {
-          key: 'codeOrganization',
+          key: 'codeOrganization' as const,
           label: 'Code Organization',
           score: activeReport.assessmentScores.codeOrganization,
+          prevScore: previousReportForProject?.assessmentScores.codeOrganization ?? null,
         },
         {
-          key: 'codeReadability',
+          key: 'codeReadability' as const,
           label: 'Code Readability',
           score: activeReport.assessmentScores.codeReadability,
+          prevScore: previousReportForProject?.assessmentScores.codeReadability ?? null,
         },
         {
-          key: 'relevantConcepts',
+          key: 'relevantConcepts' as const,
           label: 'Use of Relevant Concepts',
           score: activeReport.assessmentScores.relevantConcepts,
+          prevScore: previousReportForProject?.assessmentScores.relevantConcepts ?? null,
         },
         {
-          key: 'problemSolvingApproach',
+          key: 'problemSolvingApproach' as const,
           label: 'Problem-Solving Approach',
           score: activeReport.assessmentScores.problemSolvingApproach,
+          prevScore: previousReportForProject?.assessmentScores.problemSolvingApproach ?? null,
         },
         {
-          key: 'automatedVerification',
+          key: 'automatedVerification' as const,
           label: 'Objective Checks & Testability',
           score: activeReport.assessmentScores.automatedVerification,
+          prevScore: previousReportForProject?.assessmentScores.automatedVerification ?? null,
         },
       ]
     : [];
@@ -411,12 +477,42 @@ export const EvaluationModule: React.FC<EvaluationModuleProps> = ({
                       <span aria-hidden="true">·</span>
                       <span className="inline-flex items-center gap-1">
                         <Clock className="w-3 h-3" aria-hidden="true" />
-                        {formatTimestamp(activeReport.evaluatedAt)}
+                        {formatFirestoreTimestamp(activeReport.evaluatedAt)}
                       </span>
                     </p>
                     <h2 className="font-display text-2xl font-bold text-slate-900">
                       {activeReport.projectTitle}
                     </h2>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadReport(activeReport)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        Download Report (.md)
+                      </button>
+                      {previousReportForProject && (() => {
+                        const overallDelta =
+                          activeReport.overallScore - previousReportForProject.overallScore;
+                        const DeltaIcon = overallDelta >= 0 ? TrendingUp : TrendingDown;
+                        return (
+                          <span
+                            className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-mono font-semibold rounded-lg border ${
+                              overallDelta > 0
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : overallDelta < 0
+                                  ? 'bg-red-50 text-red-800 border-red-200'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            <DeltaIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                            {overallDelta > 0 ? `+${overallDelta}` : overallDelta} pts vs v
+                            {previousReportForProject.submissionVersion}
+                          </span>
+                        );
+                      })()}
+                    </div>
                   </div>
 
                   {overallMeta && (
@@ -454,19 +550,38 @@ export const EvaluationModule: React.FC<EvaluationModuleProps> = ({
 
                 {/* 6 Individual Assessment Scores */}
                 <div className="pt-5 border-t border-slate-100">
-                  <h3 className="text-xs font-semibold text-slate-500 mb-4">
-                    Individual Assessment Rubric Scores
-                  </h3>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <h3 className="text-xs font-semibold text-slate-500">
+                      Individual Assessment Rubric Scores
+                    </h3>
+                    {previousReportForProject && (
+                      <span className="text-[11px] font-mono text-slate-500">
+                        Deltas shown relative to v{previousReportForProject.submissionVersion}
+                      </span>
+                    )}
+                  </div>
                   <div className="grid sm:grid-cols-2 gap-x-8 gap-y-4">
                     {scoreRows.map((row) => {
                       const meta = getScoreDescriptor(row.score);
+                      const delta = row.prevScore !== null ? row.score - row.prevScore : null;
                       return (
                         <div key={row.key} className="space-y-1.5">
                           <div className="flex items-center justify-between gap-2 text-xs">
                             <span className="font-medium text-slate-800">{row.label}</span>
-                            <span className="font-mono tabular-nums text-slate-700">
-                              <strong className={meta.textClass}>{row.score}</strong> / 100 ·{' '}
-                              {meta.label}
+                            <span className="font-mono tabular-nums text-slate-700 flex items-center gap-1.5">
+                              <span>
+                                <strong className={meta.textClass}>{row.score}</strong> / 100 ·{' '}
+                                {meta.label}
+                              </span>
+                              {delta !== null && delta !== 0 && (
+                                <span
+                                  className={`font-semibold ${
+                                    delta > 0 ? 'text-emerald-700' : 'text-red-700'
+                                  }`}
+                                >
+                                  ({delta > 0 ? `+${delta}` : delta})
+                                </span>
+                              )}
                             </span>
                           </div>
                           <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
@@ -727,7 +842,7 @@ export const EvaluationModule: React.FC<EvaluationModuleProps> = ({
                           {report.projectTitle}
                         </p>
                         <p className="text-[11px] text-slate-500 mt-1">
-                          {report.careerTitle} · {formatTimestamp(report.evaluatedAt)}
+                          {report.careerTitle} · {formatFirestoreTimestamp(report.evaluatedAt)}
                         </p>
                       </button>
                     );

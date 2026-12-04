@@ -22,6 +22,26 @@ export interface FirestoreErrorInfo {
   studentId?: string | null;
 }
 
+export function formatFirestoreErrorMessage(
+  error: unknown,
+  fallback = 'Unable to sync with Firestore. Please try again.'
+): string {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; path?: string; operationType?: string };
+    if (parsed?.error) {
+      if (parsed.error.includes('Missing or insufficient permissions')) {
+        return `Firestore permission denied (${parsed.operationType || 'write'} on ${parsed.path || 'record'}). Please verify your Student ID or reload and retry.`;
+      }
+      return parsed.error;
+    }
+  } catch {
+    // Keep original message if not JSON
+  }
+  return raw;
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,

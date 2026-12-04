@@ -1,6 +1,8 @@
 {
-  "name": "CareerOS",
-  "description": "AI-powered career development companion guiding college students from career discovery and prioritized skill roadmaps to curated free learning resources.",
+  "name": "Remix CareerOS",
+  "description": "AI-powered career development companion guiding college students from career discovery and prioritized skill roadmaps to curated learning resources helping them become career ready.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }

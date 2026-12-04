@@ -5,22 +5,18 @@ import {
   Check,
   CheckCircle2,
   Clock,
-  Copy,
   Download,
   ExternalLink,
   FileCode2,
-  FileText,
   FolderGit2,
   History,
   Pencil,
   Play,
-  Plus,
   RefreshCw,
   Save,
   Send,
   Trash2,
   Upload,
-  X,
 } from 'lucide-react';
 import type {
   CareerPlan,
@@ -34,10 +30,7 @@ import type {
   StudentProjectWorkspace,
 } from '../types/career';
 import { buildProjectWorkspaceId } from '../services/careerStorage';
-import { formatFirestoreErrorMessage } from '../firebase';
 import {
-  copyTextToClipboard,
-  downloadTextFile,
   formatBytes,
   formatFirestoreTimestamp,
   isValidGitHubRepoUrl,
@@ -51,9 +44,10 @@ interface ProjectsModuleProps {
   activePlan: CareerPlan | null;
   roadmapSkills: RoadmapSkill[];
   suggestionSet: ProjectSuggestionSet | null;
+  suggestionsLoaded?: boolean;
   workspaces: StudentProjectWorkspace[];
   submissions: ProjectSubmissionRecord[];
-  onGenerateProjects: (forceRefresh?: boolean) => Promise<void>;
+  onGenerateProjects: () => Promise<void>;
   onStartProject: (suggestion: ProjectSuggestion) => Promise<string>;
   onSaveProject: (
     projectId: string,
@@ -94,18 +88,6 @@ interface ProjectsModuleProps {
     }
   ) => Promise<string | void>;
   onRequestEvaluation?: (submissionId: string) => void;
-  onCreateCustomProject: (input: {
-    title: string;
-    problemStatement: string;
-    description: string;
-    difficultyLevel: ProjectDifficulty;
-    skillsRequired: string[];
-    technologies: string[];
-    functionalRequirements: string[];
-    expectedOutcome: string;
-    evaluationCriteria: string[];
-    githubRepoUrl?: string;
-  }) => Promise<string>;
   onGoToCareers: () => void;
 }
 
@@ -149,6 +131,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
   profile,
   activePlan,
   suggestionSet,
+  suggestionsLoaded = true,
   workspaces,
   submissions,
   onGenerateProjects,
@@ -156,32 +139,17 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
   onSaveProject,
   onSubmitProject,
   onRequestEvaluation,
-  onCreateCustomProject,
   onGoToCareers,
 }) => {
   const [selectedDifficulty, setSelectedDifficulty] = useState<ProjectDifficulty>('Beginner');
-  const [selectedCustomWorkspaceId, setSelectedCustomWorkspaceId] = useState<string | null>(null);
   const [loadingSuggestions, setLoadingSuggestions] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
-
-  // Custom project creation modal/panel state
-  const [showCustomForm, setShowCustomForm] = useState(false);
-  const [creatingCustom, setCreatingCustom] = useState(false);
-  const [customTitle, setCustomTitle] = useState('');
-  const [customDifficulty, setCustomDifficulty] = useState<ProjectDifficulty>('Intermediate');
-  const [customProblem, setCustomProblem] = useState('');
-  const [customDescription, setCustomDescription] = useState('');
-  const [customTechCsv, setCustomTechCsv] = useState('');
-  const [customReqsText, setCustomReqsText] = useState('');
-  const [customGithub, setCustomGithub] = useState('');
 
   const [startingProject, setStartingProject] = useState(false);
   const [savingWorkspace, setSavingWorkspace] = useState(false);
   const [submittingWork, setSubmittingWork] = useState(false);
   const [editingDetails, setEditingDetails] = useState(false);
-  const [showReadmeGenerator, setShowReadmeGenerator] = useState(false);
-  const [copiedReadme, setCopiedReadme] = useState(false);
   const [historyScope, setHistoryScope] = useState<'project' | 'all'>('all');
   const [lastSubmittedId, setLastSubmittedId] = useState<string | null>(null);
 
@@ -212,16 +180,6 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
     );
   }, [suggestionSet]);
 
-  const customWorkspaces = useMemo(() => {
-    if (!activePlan) return [];
-    const suggestedIds = new Set(
-      suggestedProjects.map((proj) => buildProjectWorkspaceId(activePlan.id, proj))
-    );
-    return workspaces.filter(
-      (w) => w.planId === activePlan.id && (w.id.startsWith('custom-') || !suggestedIds.has(w.id))
-    );
-  }, [workspaces, suggestedProjects, activePlan?.id]);
-
   const activeSuggestion = useMemo(() => {
     if (suggestedProjects.length === 0) return null;
     return (
@@ -231,44 +189,38 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
   }, [suggestedProjects, selectedDifficulty]);
 
   const activeWorkspace = useMemo(() => {
-    if (!activePlan) return null;
-    if (selectedCustomWorkspaceId) {
-      const custom = workspaces.find((w) => w.id === selectedCustomWorkspaceId);
-      if (custom) return custom;
-    }
-    if (!activeSuggestion) return null;
+    if (!activePlan || !activeSuggestion) return null;
     const expectedId = buildProjectWorkspaceId(activePlan.id, activeSuggestion);
     return (
       workspaces.find((w) => w.id === expectedId) ||
       workspaces.find(
         (w) =>
           w.planId === activePlan.id &&
-          !w.id.startsWith('custom-') &&
           w.difficultyLevel === activeSuggestion.difficultyLevel
       ) ||
       null
     );
-  }, [activePlan, activeSuggestion, workspaces, selectedCustomWorkspaceId]);
+  }, [activePlan, activeSuggestion, workspaces]);
 
   // Auto-generate 3 project suggestions for the active plan if not cached yet
   useEffect(() => {
     if (
+      suggestionsLoaded &&
       activePlan &&
       suggestionSet === null &&
       !loadingSuggestions &&
       autoRequestedPlanId.current !== activePlan.id
     ) {
       autoRequestedPlanId.current = activePlan.id;
-      void handleRefreshSuggestions(false);
+      void handleRefreshSuggestions();
     }
-  }, [activePlan?.id, suggestionSet]);
+  }, [suggestionsLoaded, activePlan?.id, suggestionSet]);
 
   // Sync draft form whenever user switches difficulty card or workspace updates
   useEffect(() => {
     setBannerMessage(null);
     setError(null);
     setEditingDetails(false);
-    setShowReadmeGenerator(false);
 
     if (activeWorkspace) {
       setTitleDraft(activeWorkspace.title);
@@ -309,15 +261,17 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
     }
   }, [activeWorkspace?.id, activeWorkspace?.updatedAt, activeSuggestion?.id]);
 
-  const handleRefreshSuggestions = async (forceRefresh = false) => {
+  const handleRefreshSuggestions = async () => {
     if (!activePlan) return;
     setError(null);
     setLoadingSuggestions(true);
     try {
-      await onGenerateProjects(forceRefresh);
+      await onGenerateProjects();
     } catch (err) {
       setError(
-        formatFirestoreErrorMessage(err, 'Unable to generate project suggestions right now.')
+        err instanceof Error
+          ? err.message
+          : 'Unable to generate project suggestions right now.'
       );
     } finally {
       setLoadingSuggestions(false);
@@ -332,54 +286,9 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
       await onStartProject(suggestion);
       setBannerMessage(`Started "${suggestion.title}". Track progress and submit below.`);
     } catch (err) {
-      setError(formatFirestoreErrorMessage(err, 'Unable to start project workspace.'));
+      setError(err instanceof Error ? err.message : 'Unable to start project workspace.');
     } finally {
       setStartingProject(false);
-    }
-  };
-
-  const handleCreateCustomSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBannerMessage(null);
-    if (!customTitle.trim()) {
-      setError('Enter a project title.');
-      return;
-    }
-    if (customGithub.trim() && !isValidGitHubRepoUrl(customGithub)) {
-      setError('Enter a valid HTTPS repository URL (e.g., https://github.com/username/repo).');
-      return;
-    }
-
-    setCreatingCustom(true);
-    try {
-      const techs = splitCsv(customTechCsv);
-      const reqs = splitLines(customReqsText);
-      const newProjectId = await onCreateCustomProject({
-        title: customTitle.trim(),
-        difficultyLevel: customDifficulty,
-        problemStatement: customProblem.trim(),
-        description: customDescription.trim(),
-        skillsRequired: techs,
-        technologies: techs,
-        functionalRequirements: reqs,
-        expectedOutcome: '',
-        evaluationCriteria: [],
-        githubRepoUrl: customGithub.trim(),
-      });
-      setSelectedCustomWorkspaceId(newProjectId);
-      setCustomTitle('');
-      setCustomProblem('');
-      setCustomDescription('');
-      setCustomTechCsv('');
-      setCustomReqsText('');
-      setCustomGithub('');
-      setShowCustomForm(false);
-      setBannerMessage('Created custom project workspace. Track progress and submit when ready.');
-    } catch (err) {
-      setError(formatFirestoreErrorMessage(err, 'Unable to create custom project workspace.'));
-    } finally {
-      setCreatingCustom(false);
     }
   };
 
@@ -516,7 +425,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
       setEditingDetails(false);
       setBannerMessage('Project progress and details saved to Firestore.');
     } catch (err) {
-      setError(formatFirestoreErrorMessage(err, 'Unable to save project progress.'));
+      setError(err instanceof Error ? err.message : 'Unable to save project progress.');
     } finally {
       setSavingWorkspace(false);
     }
@@ -552,7 +461,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
         `Submitted work (v${(activeWorkspace.submissionCount || 0) + 1}) and logged in Submission History.`
       );
     } catch (err) {
-      setError(formatFirestoreErrorMessage(err, 'Unable to submit project work.'));
+      setError(err instanceof Error ? err.message : 'Unable to submit project work.');
     } finally {
       setSubmittingWork(false);
     }
@@ -612,175 +521,19 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <button
-            type="button"
-            onClick={() => setShowCustomForm((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            Add Custom Project
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleRefreshSuggestions(true)}
-            disabled={loadingSuggestions}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <RefreshCw
-              className={`w-3.5 h-3.5 ${loadingSuggestions ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            {loadingSuggestions ? 'Generating Projects...' : 'Regenerate 3 Projects'}
-          </button>
-        </div>
-      </div>
-
-      {/* Add Custom Project Panel */}
-      {showCustomForm && (
-        <form
-          onSubmit={(e) => void handleCreateCustomSubmit(e)}
-          className="bg-white border border-blue-200 rounded-xl p-6 space-y-4"
+        <button
+          type="button"
+          onClick={() => void handleRefreshSuggestions()}
+          disabled={loadingSuggestions}
+          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
         >
-          <div className="flex items-center justify-between gap-4 pb-3 border-b border-slate-100">
-            <div>
-              <h2 className="font-display text-lg font-bold text-slate-900">
-                Add Custom Portfolio or Coursework Project
-              </h2>
-              <p className="text-xs text-slate-500">
-                Submit any personal, hackathon, or college project under {activePlan.careerTitle} for rubric tracking & AI review.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowCustomForm(false)}
-              className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
-              aria-label="Close custom project form"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-
-          <div className="grid sm:grid-cols-3 gap-4">
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Project Title
-              </label>
-              <input
-                type="text"
-                required
-                maxLength={160}
-                value={customTitle}
-                onChange={(e) => setCustomTitle(e.target.value)}
-                placeholder="e.g., Campus Lost & Found Tracker API"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Difficulty Tier
-              </label>
-              <select
-                value={customDifficulty}
-                onChange={(e) => setCustomDifficulty(e.target.value as ProjectDifficulty)}
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-              >
-                <option value="Beginner">Beginner</option>
-                <option value="Intermediate">Intermediate</option>
-                <option value="Advanced">Advanced</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Problem Statement
-              </label>
-              <textarea
-                rows={2}
-                maxLength={2000}
-                value={customProblem}
-                onChange={(e) => setCustomProblem(e.target.value)}
-                placeholder="What user or technical problem does this project solve?"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Project Description
-              </label>
-              <textarea
-                rows={2}
-                maxLength={3000}
-                value={customDescription}
-                onChange={(e) => setCustomDescription(e.target.value)}
-                placeholder="Architecture, core user flows, and key engineering components..."
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-              />
-            </div>
-          </div>
-
-          <div className="grid md:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Technologies & Skills (comma-separated)
-              </label>
-              <input
-                type="text"
-                value={customTechCsv}
-                onChange={(e) => setCustomTechCsv(e.target.value)}
-                placeholder="React, TypeScript, Express, PostgreSQL"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                GitHub Repository URL (optional)
-              </label>
-              <input
-                type="url"
-                maxLength={500}
-                value={customGithub}
-                onChange={(e) => setCustomGithub(e.target.value)}
-                placeholder="https://github.com/username/repo"
-                className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1">
-              Functional Requirements (one per line, optional)
-            </label>
-            <textarea
-              rows={3}
-              value={customReqsText}
-              onChange={(e) => setCustomReqsText(e.target.value)}
-              placeholder={'User authentication and profile validation\nREST API endpoints with clean error handling\nUnit tests and README setup guide'}
-              className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-600"
-            />
-          </div>
-
-          <div className="flex justify-end gap-2.5">
-            <button
-              type="button"
-              onClick={() => setShowCustomForm(false)}
-              className="px-4 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={creatingCustom}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg disabled:opacity-50"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              {creatingCustom ? 'Creating...' : 'Create Project Workspace'}
-            </button>
-          </div>
-        </form>
-      )}
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${loadingSuggestions ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          {loadingSuggestions ? 'Generating Projects...' : 'Regenerate 3 Projects'}
+        </button>
+      </div>
 
       {error && (
         <div
@@ -794,7 +547,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
           {!suggestedProjects.length && (
             <button
               type="button"
-              onClick={() => void handleRefreshSuggestions(true)}
+              onClick={() => void handleRefreshSuggestions()}
               className="text-xs font-semibold text-red-900 underline whitespace-nowrap shrink-0"
             >
               Retry
@@ -826,7 +579,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
       )}
 
       {/* Loading skeleton */}
-      {loadingSuggestions && suggestedProjects.length === 0 ? (
+      {(loadingSuggestions || !suggestionsLoaded) && suggestedProjects.length === 0 ? (
         <div className="grid md:grid-cols-3 gap-5 animate-pulse" aria-busy="true">
           {[1, 2, 3].map((n) => (
             <div key={n} className="h-44 bg-white border border-slate-200 rounded-xl p-6 space-y-3">
@@ -846,12 +599,9 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
                 workspaces.find((w) => w.id === expectedId) ||
                 workspaces.find(
                   (w) =>
-                    w.planId === activePlan.id &&
-                    !w.id.startsWith('custom-') &&
-                    w.difficultyLevel === proj.difficultyLevel
+                    w.planId === activePlan.id && w.difficultyLevel === proj.difficultyLevel
                 );
-              const isSelected =
-                !selectedCustomWorkspaceId && activeSuggestion.difficultyLevel === proj.difficultyLevel;
+              const isSelected = activeSuggestion.difficultyLevel === proj.difficultyLevel;
               const statusLabel = !ws
                 ? 'Not Started'
                 : ws.status === 'submitted'
@@ -862,10 +612,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
                 <button
                   key={proj.id}
                   type="button"
-                  onClick={() => {
-                    setSelectedCustomWorkspaceId(null);
-                    setSelectedDifficulty(proj.difficultyLevel);
-                  }}
+                  onClick={() => setSelectedDifficulty(proj.difficultyLevel)}
                   className={`text-left p-5 rounded-xl border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 ${
                     isSelected
                       ? 'bg-blue-50/60 border-blue-600'
@@ -899,34 +646,6 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
             })}
           </div>
 
-          {customWorkspaces.length > 0 && (
-            <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-slate-600 mr-1">
-                Custom Projects ({customWorkspaces.length}):
-              </span>
-              {customWorkspaces.map((cw) => {
-                const isSelected = selectedCustomWorkspaceId === cw.id;
-                return (
-                  <button
-                    key={cw.id}
-                    type="button"
-                    onClick={() => setSelectedCustomWorkspaceId(cw.id)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
-                      isSelected
-                        ? 'bg-blue-50 text-blue-800 border-blue-600'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-300'
-                    }`}
-                  >
-                    {cw.title}{' '}
-                    <span className="font-mono text-[11px] text-slate-500">
-                      ({cw.status === 'submitted' ? `v${cw.submissionCount}` : `${cw.progressPercent}%`})
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
           {/* Selected Project Specification & Active Workspace */}
           <div className="grid lg:grid-cols-12 gap-8 items-start">
             {/* Left 7 cols: Full Project Specification (all 9 required attributes) */}
@@ -934,10 +653,7 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-5 border-b border-slate-100">
                 <div>
                   <p className="text-xs text-slate-500 mb-1">
-                    Difficulty Level:{' '}
-                    <strong className="text-slate-800">
-                      {activeWorkspace ? activeWorkspace.difficultyLevel : activeSuggestion.difficultyLevel}
-                    </strong>
+                    Difficulty Level: <strong className="text-slate-800">{activeSuggestion.difficultyLevel}</strong>
                     <span aria-hidden="true"> · </span>
                     <span>
                       {activeWorkspace
@@ -952,171 +668,27 @@ export const ProjectsModule: React.FC<ProjectsModuleProps> = ({
                   </h2>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {!activeWorkspace ? (
                   <button
                     type="button"
-                    onClick={() => setShowReadmeGenerator((prev) => !prev)}
-                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
-                      showReadmeGenerator
-                        ? 'bg-blue-50 text-blue-800 border border-blue-200'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                    }`}
+                    disabled={startingProject}
+                    onClick={() => void handleStart(activeSuggestion)}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
-                    <FileText className="w-3.5 h-3.5" aria-hidden="true" />
-                    {showReadmeGenerator ? 'Hide README' : 'Starter README.md'}
+                    <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                    {startingProject ? 'Starting...' : 'Start Project'}
                   </button>
-
-                  {!activeWorkspace ? (
-                    <button
-                      type="button"
-                      disabled={startingProject}
-                      onClick={() => void handleStart(activeSuggestion)}
-                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                    >
-                      <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                      {startingProject ? 'Starting...' : 'Start Project'}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setEditingDetails((prev) => !prev)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
-                      {editingDetails ? 'Close Editor' : 'Update Project Details'}
-                    </button>
-                  )}
-                </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setEditingDetails((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Pencil className="w-3.5 h-3.5" aria-hidden="true" />
+                    {editingDetails ? 'Close Editor' : 'Update Project Details'}
+                  </button>
+                )}
               </div>
-
-              {showReadmeGenerator && (() => {
-                const readmeTitle = activeWorkspace ? activeWorkspace.title : activeSuggestion.title;
-                const readmeDifficulty = activeWorkspace
-                  ? activeWorkspace.difficultyLevel
-                  : activeSuggestion.difficultyLevel;
-                const readmeProblem = activeWorkspace
-                  ? activeWorkspace.problemStatement
-                  : activeSuggestion.problemStatement;
-                const readmeDesc = activeWorkspace
-                  ? activeWorkspace.description
-                  : activeSuggestion.description;
-                const readmeOutcome = activeWorkspace
-                  ? activeWorkspace.expectedOutcome
-                  : activeSuggestion.expectedOutcome;
-
-                const readmeLines: string[] = [
-                  `# ${readmeTitle}`,
-                  '',
-                  `> **Career Track:** ${activePlan.careerTitle} | **Tier:** ${readmeDifficulty} | **Author:** ${profile.name} (${profile.studentId})`,
-                  '',
-                  '## Problem Statement',
-                  readmeProblem,
-                  '',
-                  '## Overview & Architecture',
-                  readmeDesc,
-                  '',
-                ];
-
-                if (displayedTech.length > 0 || displayedSkills.length > 0) {
-                  readmeLines.push('## Tech Stack & Core Skills');
-                  if (displayedTech.length > 0) {
-                    readmeLines.push(`- **Technologies:** ${displayedTech.join(', ')}`);
-                  }
-                  if (displayedSkills.length > 0) {
-                    readmeLines.push(`- **Skills Practiced:** ${displayedSkills.join(', ')}`);
-                  }
-                  readmeLines.push('');
-                }
-
-                if (displayedReqs.length > 0) {
-                  readmeLines.push('## Functional Requirements');
-                  for (const req of displayedReqs) {
-                    const done = completedRequirements.includes(req);
-                    readmeLines.push(`- [${done ? 'x' : ' '}] ${req}`);
-                  }
-                  readmeLines.push('');
-                }
-
-                if (readmeOutcome) {
-                  readmeLines.push('## Expected Outcome');
-                  readmeLines.push(readmeOutcome);
-                  readmeLines.push('');
-                }
-
-                if (displayedCriteria.length > 0) {
-                  readmeLines.push('## Evaluation Rubric Criteria');
-                  for (const crit of displayedCriteria) {
-                    readmeLines.push(`- ${crit}`);
-                  }
-                  readmeLines.push('');
-                }
-
-                if (liveDemoUrl.trim()) {
-                  readmeLines.push('## Live Demo');
-                  readmeLines.push(`- ${liveDemoUrl.trim()}`);
-                  readmeLines.push('');
-                }
-
-                if (progressNotes.trim()) {
-                  readmeLines.push('## Implementation & Build Notes');
-                  readmeLines.push(progressNotes.trim());
-                  readmeLines.push('');
-                }
-
-                const readmeMarkdown = readmeLines.join('\n').trim();
-
-                return (
-                  <div className="bg-slate-50 border border-blue-200 rounded-xl p-5 space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                          <FileText className="w-4 h-4 text-blue-700" aria-hidden="true" />
-                          Starter README.md Generator
-                        </h3>
-                        <p className="text-xs text-slate-600">
-                          Ready-to-commit documentation built from your requirements checklist, stack, and build notes.
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const ok = await copyTextToClipboard(readmeMarkdown);
-                            if (ok) {
-                              setCopiedReadme(true);
-                              window.setTimeout(() => setCopiedReadme(false), 2000);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          {copiedReadme ? (
-                            <>
-                              <Check className="w-3.5 h-3.5 text-emerald-700" aria-hidden="true" />
-                              Copied README
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                              Copy README
-                            </>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => downloadTextFile('README.md', readmeMarkdown)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                          Download README.md
-                        </button>
-                      </div>
-                    </div>
-                    <pre className="bg-white border border-slate-200 rounded-lg p-4 text-xs font-mono text-slate-800 whitespace-pre-wrap leading-relaxed max-h-64 overflow-y-auto">
-                      {readmeMarkdown}
-                    </pre>
-                  </div>
-                );
-              })()}
 
               {editingDetails && activeWorkspace ? (
                 <div className="space-y-4 bg-slate-50 border border-slate-200 rounded-xl p-5">

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  addCustomRoadmapSkill,
   buildProfileFingerprint,
   createCareerPlanWithSkills,
   fetchStudentProfileById,
@@ -14,7 +13,6 @@ import {
   saveSkillResources,
   saveStudentProfile,
   setStudentActivePlan,
-  startCustomProjectWorkspace,
   startProjectWorkspace,
   submitProjectWork,
   subscribeCareerPlans,
@@ -39,21 +37,20 @@ import type {
   CareerPlan,
   CareerSuggestion,
   CareerSuggestionSet,
-  ProjectDifficulty,
+  LearningResource,
   ProjectEvaluationReport,
   ProjectSubmissionRecord,
   ProjectSuggestion,
   ProjectSuggestionSet,
-  RoadmapPhase,
+  RecentStudentEntry,
   RoadmapSkill,
-  SkillCategory,
   SkillLevel,
+  SkillResourceCache,
   StudentProfile,
   StudentProjectFile,
   StudentProjectWorkspace,
   YearOfStudy,
 } from './types/career';
-import { formatFirestoreErrorMessage } from './firebase';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TopBar } from './components/TopBar';
 import { StudentLoginModule } from './components/StudentLoginModule';
@@ -67,12 +64,41 @@ import { DashboardModule } from './components/DashboardModule';
 const STUDENT_ID_STORAGE_KEY = 'careeros_student_id';
 const MODULE_STORAGE_KEY = 'careeros_active_module';
 const SKILL_STORAGE_KEY = 'careeros_selected_skill';
+const RECENT_STUDENTS_STORAGE_KEY = 'careeros_recent_students';
 
 function getInitialStudentId(): string | null {
   const saved = window.localStorage.getItem(STUDENT_ID_STORAGE_KEY);
   if (!saved) return null;
   const normalized = normalizeStudentId(saved);
   return isValidStudentIdFormat(normalized) ? normalized : null;
+}
+
+function loadRecentStudents(): RecentStudentEntry[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_STUDENTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RecentStudentEntry =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof (item as RecentStudentEntry).studentId === 'string' &&
+          isValidStudentIdFormat((item as RecentStudentEntry).studentId)
+      )
+      .slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentStudentsList(list: RecentStudentEntry[]) {
+  try {
+    window.localStorage.setItem(RECENT_STUDENTS_STORAGE_KEY, JSON.stringify(list.slice(0, 3)));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 function getInitialModule(): AppModule {
@@ -98,9 +124,11 @@ function CareerOSWorkspace() {
   const [showOnboardingForm, setShowOnboardingForm] = useState(false);
 
   const [suggestionSet, setSuggestionSet] = useState<CareerSuggestionSet | null>(null);
+  const [suggestionsLoaded, setSuggestionsLoaded] = useState(false);
   const [careerPlans, setCareerPlans] = useState<CareerPlan[]>([]);
   const [roadmapSkills, setRoadmapSkills] = useState<RoadmapSkill[]>([]);
   const [projectSuggestionSet, setProjectSuggestionSet] = useState<ProjectSuggestionSet | null>(null);
+  const [projectSuggestionsLoaded, setProjectSuggestionsLoaded] = useState(false);
   const [projectWorkspaces, setProjectWorkspaces] = useState<StudentProjectWorkspace[]>([]);
   const [projectSubmissions, setProjectSubmissions] = useState<ProjectSubmissionRecord[]>([]);
   const [projectEvaluations, setProjectEvaluations] = useState<ProjectEvaluationReport[]>([]);
@@ -110,7 +138,28 @@ function CareerOSWorkspace() {
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(() =>
     window.localStorage.getItem(SKILL_STORAGE_KEY)
   );
+  const [recentStudents, setRecentStudents] = useState<RecentStudentEntry[]>(loadRecentStudents);
+  const [logoutNotice, setLogoutNotice] = useState<string | null>(null);
   const [firestoreError, setFirestoreError] = useState<Error | null>(null);
+
+  const rememberRecentStudent = (entry: RecentStudentEntry) => {
+    setRecentStudents((prev) => {
+      const next = [entry, ...prev.filter((item) => item.studentId !== entry.studentId)].slice(
+        0,
+        3
+      );
+      saveRecentStudentsList(next);
+      return next;
+    });
+  };
+
+  const handleRemoveRecentStudent = (targetId: string) => {
+    setRecentStudents((prev) => {
+      const next = prev.filter((item) => item.studentId !== targetId);
+      saveRecentStudentsList(next);
+      return next;
+    });
+  };
 
   // Persist active studentId, module, and selected skill across refreshes
   useEffect(() => {
@@ -137,9 +186,11 @@ function CareerOSWorkspace() {
       setProfile(null);
       setProfileLoaded(true);
       setSuggestionSet(null);
+      setSuggestionsLoaded(false);
       setCareerPlans([]);
       setRoadmapSkills([]);
       setProjectSuggestionSet(null);
+      setProjectSuggestionsLoaded(false);
       setProjectWorkspaces([]);
       setProjectSubmissions([]);
       setProjectEvaluations([]);
@@ -147,6 +198,7 @@ function CareerOSWorkspace() {
     }
 
     setProfileLoaded(false);
+    setSuggestionsLoaded(false);
 
     const unsubProfile = subscribeStudentProfile(
       studentId,
@@ -162,14 +214,25 @@ function CareerOSWorkspace() {
         setProfile(nextProfile);
         setProfileLoaded(true);
         setShowOnboardingForm(false);
+        rememberRecentStudent({
+          studentId: nextProfile.studentId,
+          name: nextProfile.name,
+          branch: nextProfile.branch || '',
+        });
       },
       (err) => setFirestoreError(err)
     );
 
     const unsubSuggestions = subscribeCareerSuggestions(
       studentId,
-      (nextSet) => setSuggestionSet(nextSet),
-      (err) => setFirestoreError(err)
+      (nextSet) => {
+        setSuggestionSet(nextSet);
+        setSuggestionsLoaded(true);
+      },
+      (err) => {
+        setSuggestionsLoaded(true);
+        setFirestoreError(err);
+      }
     );
 
     const unsubPlans = subscribeCareerPlans(
@@ -220,8 +283,11 @@ function CareerOSWorkspace() {
     if (!studentId || !activePlan) {
       setRoadmapSkills([]);
       setProjectSuggestionSet(null);
+      setProjectSuggestionsLoaded(false);
       return;
     }
+
+    setProjectSuggestionsLoaded(false);
 
     const unsubSkills = subscribeRoadmapSkills(
       studentId,
@@ -233,8 +299,14 @@ function CareerOSWorkspace() {
     const unsubProjectSuggestions = subscribeProjectSuggestions(
       studentId,
       activePlan.id,
-      (set) => setProjectSuggestionSet(set),
-      (err) => setFirestoreError(err)
+      (set) => {
+        setProjectSuggestionSet(set);
+        setProjectSuggestionsLoaded(true);
+      },
+      (err) => {
+        setProjectSuggestionsLoaded(true);
+        setFirestoreError(err);
+      }
     );
 
     return () => {
@@ -243,12 +315,29 @@ function CareerOSWorkspace() {
     };
   }, [studentId, activePlan?.id]);
 
+  if (firestoreError) {
+    throw firestoreError;
+  }
+
   const handleGetStarted = () => {
+    setLogoutNotice(null);
     setActiveModule('login');
     setShowOnboardingForm(true);
   };
 
   const handleLogout = () => {
+    if (profile) {
+      rememberRecentStudent({
+        studentId: profile.studentId,
+        name: profile.name,
+        branch: profile.branch || '',
+      });
+      setLogoutNotice(
+        `Signed out of ${profile.name}'s session. Your progress stays saved under Student ID ${profile.studentId}.`
+      );
+    } else {
+      setLogoutNotice('Signed out successfully.');
+    }
     setStudentId(null);
     setProfile(null);
     setSuggestionSet(null);
@@ -261,8 +350,8 @@ function CareerOSWorkspace() {
     setPendingEvalSubmissionId(null);
     setSelectedSkillId(null);
     window.localStorage.removeItem(STUDENT_ID_STORAGE_KEY);
-    window.localStorage.removeItem(SKILL_STORAGE_KEY);
     window.localStorage.removeItem(MODULE_STORAGE_KEY);
+    window.localStorage.removeItem(SKILL_STORAGE_KEY);
     setShowOnboardingForm(false);
     setActiveModule('login');
   };
@@ -276,8 +365,14 @@ function CareerOSWorkspace() {
     if (!found) {
       throw new Error(`No student profile found for ID "${normalized}". Check your ID or click Get Started to create a new profile.`);
     }
+    setLogoutNotice(null);
     setStudentId(found.studentId);
     setProfile(found);
+    rememberRecentStudent({
+      studentId: found.studentId,
+      name: found.name,
+      branch: found.branch || '',
+    });
     setShowOnboardingForm(false);
     setActiveModule(found.activePlanId ? 'roadmap' : 'careers');
   };
@@ -317,9 +412,9 @@ function CareerOSWorkspace() {
     setActiveModule(target);
   };
 
-  const handleGenerateSuggestions = async (forceRefresh = false) => {
+  const handleGenerateSuggestions = async () => {
     if (!studentId || !profile) throw new Error('Complete your student profile first.');
-    const suggestions = await fetchCareerSuggestions(profile, forceRefresh);
+    const suggestions = await fetchCareerSuggestions(profile);
     const fingerprint = buildProfileFingerprint(profile);
     await saveCareerSuggestions(studentId, fingerprint, suggestions, Boolean(suggestionSet));
   };
@@ -354,6 +449,34 @@ function CareerOSWorkspace() {
     );
   };
 
+  const handleAddChecklistItem = async (skill: RoadmapSkill, label: string) => {
+    if (!studentId || !activePlan) return;
+    const cleanedLabel = label.trim().slice(0, 220);
+    if (!cleanedLabel || skill.checklist.length >= 10) return;
+
+    const updatedChecklist = [
+      ...skill.checklist,
+      {
+        id: `chk-custom-${Date.now()}`,
+        label: cleanedLabel,
+        completed: false,
+      },
+    ];
+
+    const newCompletedSkillsCount = roadmapSkills.reduce((count, s) => {
+      const done = s.id === skill.id ? false : s.isCompleted;
+      return count + (done ? 1 : 0);
+    }, 0);
+
+    await updateRoadmapSkillProgress(
+      studentId,
+      activePlan.id,
+      skill.id,
+      { checklist: updatedChecklist, isCompleted: false },
+      newCompletedSkillsCount
+    );
+  };
+
   const handleToggleSkillComplete = async (skill: RoadmapSkill) => {
     if (!studentId || !activePlan) return;
     const nextCompleted = !skill.isCompleted;
@@ -376,75 +499,10 @@ function CareerOSWorkspace() {
     await updateRoadmapSkillProgress(studentId, activePlan.id, skill.id, { notes });
   };
 
-  const handleAddChecklistItem = async (skill: RoadmapSkill, label: string) => {
-    if (!studentId || !activePlan) return;
-    const trimmed = label.trim().slice(0, 220);
-    if (!trimmed || skill.checklist.length >= 10) return;
-
-    const updatedChecklist = [
-      ...skill.checklist,
-      { id: `chk-${Date.now()}`, label: trimmed, completed: false },
-    ].slice(0, 10);
-
-    const allDone =
-      updatedChecklist.length > 0 && updatedChecklist.every((c) => c.completed);
-
-    const newCompletedSkillsCount = roadmapSkills.reduce((count, s) => {
-      const done = s.id === skill.id ? allDone : s.isCompleted;
-      return count + (done ? 1 : 0);
-    }, 0);
-
-    await updateRoadmapSkillProgress(
-      studentId,
-      activePlan.id,
-      skill.id,
-      { checklist: updatedChecklist, isCompleted: allDone },
-      newCompletedSkillsCount
-    );
-  };
-
-  const handleRemoveChecklistItem = async (skill: RoadmapSkill, itemId: string) => {
-    if (!studentId || !activePlan) return;
-    if (skill.checklist.length <= 1) return;
-
-    const updatedChecklist = skill.checklist.filter((c) => c.id !== itemId);
-    const allDone =
-      updatedChecklist.length > 0 && updatedChecklist.every((c) => c.completed);
-
-    const newCompletedSkillsCount = roadmapSkills.reduce((count, s) => {
-      const done = s.id === skill.id ? allDone : s.isCompleted;
-      return count + (done ? 1 : 0);
-    }, 0);
-
-    await updateRoadmapSkillProgress(
-      studentId,
-      activePlan.id,
-      skill.id,
-      { checklist: updatedChecklist, isCompleted: allDone },
-      newCompletedSkillsCount
-    );
-  };
-
-  const handleAddCustomSkill = async (input: {
-    name: string;
-    phase: RoadmapPhase;
-    category: SkillCategory;
-    estimatedHours: number;
-    whyItMatters: string;
-    learningOpportunity: string;
-    checklistLabels: string[];
-  }) => {
-    if (!studentId || !activePlan) {
-      throw new Error('Select a career roadmap first.');
-    }
-    await addCustomRoadmapSkill(studentId, activePlan.id, roadmapSkills, input);
-  };
-
   const handleFetchAndSaveResources = async (
     skill: RoadmapSkill,
     hasExistingCache: boolean,
-    signal?: AbortSignal,
-    forceRefresh = false
+    signal?: AbortSignal
   ) => {
     if (!studentId || !profile || !activePlan) return null;
     const data = await fetchSkillResources(
@@ -453,7 +511,6 @@ function CareerOSWorkspace() {
         careerTitle: activePlan.careerTitle,
         skillLevel: profile.skillLevel,
         phase: skill.phase,
-        forceRefresh,
       },
       signal
     );
@@ -471,7 +528,36 @@ function CareerOSWorkspace() {
     return data;
   };
 
-  const handleGenerateProjects = async (forceRefresh = false) => {
+  const handleAddCustomResource = async (
+    skill: RoadmapSkill,
+    existingCache: SkillResourceCache | null,
+    resource: LearningResource
+  ) => {
+    if (!studentId || !activePlan) return;
+    const currentResources = existingCache?.resources || [];
+    const currentSources = existingCache?.groundingSources || [];
+    const nextResources = [resource, ...currentResources].slice(0, 15);
+    const nextSources = [{ title: resource.title, url: resource.url }, ...currentSources].slice(
+      0,
+      15
+    );
+    await saveSkillResources(
+      studentId,
+      activePlan.id,
+      skill.id,
+      skill.name,
+      {
+        studySummary:
+          existingCache?.studySummary ||
+          `Curated study references and student bookmarks for ${skill.name}.`,
+        resources: nextResources,
+        groundingSources: nextSources,
+      },
+      Boolean(existingCache)
+    );
+  };
+
+  const handleGenerateProjects = async () => {
     if (!studentId || !profile || !activePlan) return;
     const projects = await fetchProjectSuggestions({
       studentProfile: profile,
@@ -479,7 +565,6 @@ function CareerOSWorkspace() {
       summary: activePlan.summary,
       jobDescription: activePlan.jobDescription,
       skills: roadmapSkills.map((s) => s.name),
-      forceRefresh,
     });
     await saveProjectSuggestions(
       studentId,
@@ -495,24 +580,6 @@ function CareerOSWorkspace() {
       throw new Error('Select a career roadmap first.');
     }
     return startProjectWorkspace(studentId, activePlan.id, activePlan.careerTitle, suggestion);
-  };
-
-  const handleCreateCustomProject = async (input: {
-    title: string;
-    problemStatement: string;
-    description: string;
-    difficultyLevel: ProjectDifficulty;
-    skillsRequired: string[];
-    technologies: string[];
-    functionalRequirements: string[];
-    expectedOutcome: string;
-    evaluationCriteria: string[];
-    githubRepoUrl?: string;
-  }): Promise<string> => {
-    if (!studentId || !activePlan) {
-      throw new Error('Select a career roadmap first.');
-    }
-    return startCustomProjectWorkspace(studentId, activePlan.id, activePlan.careerTitle, input);
   };
 
   const handleSaveProject = async (
@@ -627,42 +694,13 @@ function CareerOSWorkspace() {
         onNavigate={handleNavigate}
         hasProfile={Boolean(profile)}
         hasActivePlan={Boolean(activePlan)}
+        studentName={profile?.name}
+        studentId={profile?.studentId}
         onGetStarted={handleGetStarted}
         onLogout={handleLogout}
       />
 
       <main className="flex-1">
-        {firestoreError && (
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-4">
-            <div
-              role="alert"
-              className="p-4 bg-red-50 border border-red-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-sm text-red-900"
-            >
-              <span>
-                {formatFirestoreErrorMessage(
-                  firestoreError,
-                  'A temporary database sync issue occurred.'
-                )}
-              </span>
-              <div className="flex items-center gap-3 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => window.location.reload()}
-                  className="text-xs font-semibold text-red-900 underline"
-                >
-                  Reload
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setFirestoreError(null)}
-                  className="text-xs font-medium text-red-800 hover:underline"
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
         {studentId && !profileLoaded ? (
           <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-14 space-y-6 animate-pulse">
             <div className="h-8 w-64 bg-slate-200 rounded" />
@@ -672,17 +710,24 @@ function CareerOSWorkspace() {
           <StudentLoginModule
             profile={profile}
             showOnboardingForm={showOnboardingForm}
-            onStartOnboarding={() => setShowOnboardingForm(true)}
+            logoutNotice={logoutNotice}
+            onDismissLogoutNotice={() => setLogoutNotice(null)}
+            recentStudents={recentStudents}
+            onRemoveRecentStudent={handleRemoveRecentStudent}
+            onStartOnboarding={() => {
+              setLogoutNotice(null);
+              setShowOnboardingForm(true);
+            }}
             onCancelOnboarding={() => setShowOnboardingForm(false)}
             onResumeById={handleResumeById}
             onCreateOrSaveProfile={handleCreateOrSaveProfile}
             onGoToCareers={() => setActiveModule('careers')}
-            onLogout={handleLogout}
           />
         ) : resolvedModule === 'careers' && profile ? (
           <CareerSuggestionsModule
             profile={profile}
             suggestionSet={suggestionSet}
+            suggestionsLoaded={suggestionsLoaded}
             careerPlans={careerPlans}
             onGenerateSuggestions={handleGenerateSuggestions}
             onSelectCareer={handleSelectCareer}
@@ -703,17 +748,13 @@ function CareerOSWorkspace() {
               if (studentId) await setStudentActivePlan(studentId, planId);
             }}
             onToggleChecklistItem={handleToggleChecklistItem}
-            onToggleSkillComplete={handleToggleSkillComplete}
-            onSaveNotes={handleSaveNotes}
             onAddChecklistItem={handleAddChecklistItem}
-            onRemoveChecklistItem={handleRemoveChecklistItem}
-            onAddCustomSkill={handleAddCustomSkill}
+            onToggleSkillComplete={handleToggleSkillComplete}
             onOpenSkillStudio={(skillId) => {
               setSelectedSkillId(skillId);
               setActiveModule('skills');
             }}
             onGoToCareers={() => setActiveModule('careers')}
-            onGoToProjects={() => setActiveModule('projects')}
           />
         ) : resolvedModule === 'skills' ? (
           <SkillDevelopmentModule
@@ -726,6 +767,7 @@ function CareerOSWorkspace() {
             onToggleChecklistItem={handleToggleChecklistItem}
             onSaveNotes={handleSaveNotes}
             onFetchAndSaveResources={handleFetchAndSaveResources}
+            onAddCustomResource={handleAddCustomResource}
             onGoToRoadmap={() => setActiveModule('roadmap')}
           />
         ) : resolvedModule === 'projects' ? (
@@ -734,6 +776,7 @@ function CareerOSWorkspace() {
             activePlan={activePlan}
             roadmapSkills={roadmapSkills}
             suggestionSet={projectSuggestionSet}
+            suggestionsLoaded={projectSuggestionsLoaded}
             workspaces={projectWorkspaces}
             submissions={projectSubmissions}
             onGenerateProjects={handleGenerateProjects}
@@ -744,7 +787,6 @@ function CareerOSWorkspace() {
               setPendingEvalSubmissionId(submissionId);
               setActiveModule('evaluation');
             }}
-            onCreateCustomProject={handleCreateCustomProject}
             onGoToCareers={() => setActiveModule('careers')}
           />
         ) : resolvedModule === 'evaluation' ? (

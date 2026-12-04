@@ -27,6 +27,12 @@ export interface StudentProfile {
   updatedAt?: unknown;
 }
 
+export interface RecentStudentEntry {
+  studentId: string;
+  name: string;
+  branch: string;
+}
+
 export interface CareerSuggestion {
   id: string;
   title: string;

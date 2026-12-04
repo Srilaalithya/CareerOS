@@ -5,32 +5,24 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   ExternalLink,
   Globe,
-  HelpCircle,
-  Pause,
-  Play,
+  Plus,
   RefreshCw,
-  RotateCcw,
   Save,
   Search,
-  Timer,
 } from 'lucide-react';
 import type {
   CareerPlan,
   GroundingSource,
   LearningResource,
+  LearningResourceType,
   RoadmapSkill,
   SkillLevel,
-  SkillPracticeQuestion,
   SkillResourceCache,
 } from '../types/career';
 import { subscribeSkillResources } from '../services/careerStorage';
-import { fetchSkillPracticeQuestions } from '../services/aiClient';
-import { formatFirestoreErrorMessage } from '../firebase';
-import { isSafeHttpUrl } from '../utils/formatters';
+import { isValidHttpsUrl } from '../utils/formatters';
 
 interface SkillDevelopmentModuleProps {
   studentId: string;
@@ -44,42 +36,30 @@ interface SkillDevelopmentModuleProps {
   onFetchAndSaveResources: (
     skill: RoadmapSkill,
     hasExistingCache: boolean,
-    signal?: AbortSignal,
-    forceRefresh?: boolean
+    signal?: AbortSignal
   ) => Promise<{
     studySummary: string;
     resources: LearningResource[];
     groundingSources: GroundingSource[];
   } | null>;
+  onAddCustomResource: (
+    skill: RoadmapSkill,
+    existingCache: SkillResourceCache | null,
+    resource: LearningResource
+  ) => Promise<void>;
   onGoToRoadmap: () => void;
-}
-
-interface PersistedPracticeState {
-  practiceByKey: Record<string, SkillPracticeQuestion[]>;
-  revealedAnswers: Record<string, boolean>;
-  confidenceRatings: Record<string, 'review' | 'confident'>;
-}
-
-function getPracticeStorageKey(studentId: string, planId: string): string {
-  return `careeros_practice_${studentId}_${planId}`;
-}
-
-function formatTimerClock(totalSeconds: number): string {
-  const mins = Math.floor(Math.max(0, totalSeconds) / 60);
-  const secs = Math.max(0, totalSeconds) % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
   studentId,
   activePlan,
   skills,
-  skillLevel,
   selectedSkillId,
   onSelectSkillId,
   onToggleChecklistItem,
   onSaveNotes,
   onFetchAndSaveResources,
+  onAddCustomResource,
   onGoToRoadmap,
 }) => {
   const [searchTerm, setSearchTerm] = useState('');
@@ -88,17 +68,12 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
   const [loadingSkillKey, setLoadingSkillKey] = useState<string | null>(null);
   const [resourceError, setResourceError] = useState<string | null>(null);
 
-  const [practiceByKey, setPracticeByKey] = useState<Record<string, SkillPracticeQuestion[]>>({});
-  const [loadingPracticeKey, setLoadingPracticeKey] = useState<string | null>(null);
-  const [practiceError, setPracticeError] = useState<string | null>(null);
-  const [revealedAnswers, setRevealedAnswers] = useState<Record<string, boolean>>({});
-  const [confidenceRatings, setConfidenceRatings] = useState<Record<string, 'review' | 'confident'>>({});
-  const [practiceFilter, setPracticeFilter] = useState<'all' | 'Core' | 'Applied' | 'Scenario'>('all');
-
-  // Focus Study Timer state
-  const [timerPresetMinutes, setTimerPresetMinutes] = useState<number>(25);
-  const [timerSecondsLeft, setTimerSecondsLeft] = useState<number>(25 * 60);
-  const [timerRunning, setTimerRunning] = useState<boolean>(false);
+  const [showAddResourceForm, setShowAddResourceForm] = useState(false);
+  const [customTitle, setCustomTitle] = useState('');
+  const [customUrl, setCustomUrl] = useState('');
+  const [customProvider, setCustomProvider] = useState('');
+  const [customType, setCustomType] = useState<LearningResourceType>('Course');
+  const [savingCustomResource, setSavingCustomResource] = useState(false);
 
   const [notesDraft, setNotesDraft] = useState('');
   const [savingNotes, setSavingNotes] = useState(false);
@@ -121,71 +96,11 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
   const isCheckingCache = Boolean(currentSkillKey && cacheLoadedForKey !== currentSkillKey);
   const loadingResources = Boolean(currentSkillKey && loadingSkillKey === currentSkillKey);
 
-  // Sync notes draft & clear practice error when switching skill
+  // Sync notes draft when switching skill
   useEffect(() => {
     setNotesDraft(activeSkill?.notes || '');
     setNotesSavedBanner(false);
-    setPracticeError(null);
-    setPracticeFilter('all');
   }, [activeSkill?.id, activeSkill?.notes]);
-
-  // Load persisted practice questions & ratings per student + career plan
-  useEffect(() => {
-    if (!activePlan) {
-      setPracticeByKey({});
-      setRevealedAnswers({});
-      setConfidenceRatings({});
-      return;
-    }
-    try {
-      const raw = window.localStorage.getItem(getPracticeStorageKey(studentId, activePlan.id));
-      if (!raw) {
-        setPracticeByKey({});
-        setRevealedAnswers({});
-        setConfidenceRatings({});
-        return;
-      }
-      const parsed = JSON.parse(raw) as Partial<PersistedPracticeState>;
-      setPracticeByKey(parsed.practiceByKey || {});
-      setRevealedAnswers(parsed.revealedAnswers || {});
-      setConfidenceRatings(parsed.confidenceRatings || {});
-    } catch {
-      // ignore corrupted local storage
-    }
-  }, [studentId, activePlan?.id]);
-
-  // Persist practice progress to localStorage
-  useEffect(() => {
-    if (!activePlan) return;
-    try {
-      const payload: PersistedPracticeState = {
-        practiceByKey,
-        revealedAnswers,
-        confidenceRatings,
-      };
-      window.localStorage.setItem(
-        getPracticeStorageKey(studentId, activePlan.id),
-        JSON.stringify(payload)
-      );
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [studentId, activePlan?.id, practiceByKey, revealedAnswers, confidenceRatings]);
-
-  // Focus Study Timer countdown tick
-  useEffect(() => {
-    if (!timerRunning) return;
-    const id = window.setInterval(() => {
-      setTimerSecondsLeft((prev) => {
-        if (prev <= 1) {
-          setTimerRunning(false);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [timerRunning]);
 
   // Abort in-flight request on unmount
   useEffect(() => {
@@ -203,6 +118,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
     setResourceCache(null);
     setResourceError(null);
     setCacheLoadedForKey(null);
+    setShowAddResourceForm(false);
 
     if (!activePlan || !activeSkill || !currentSkillKey) {
       return;
@@ -250,7 +166,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
     setLoadingSkillKey(null);
   };
 
-  const handleFetchResources = async (forceRefresh: boolean) => {
+  const handleFetchResources = async (_forceRefresh: boolean) => {
     if (!activePlan || !activeSkill || !currentSkillKey) return;
 
     abortControllerRef.current?.abort();
@@ -270,8 +186,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
       const saved = await onFetchAndSaveResources(
         targetSkill,
         hadCache,
-        controller.signal,
-        forceRefresh
+        controller.signal
       );
       if (
         controller.signal.aborted ||
@@ -298,7 +213,6 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
         requestSeqRef.current !== seq ||
         activeSkillKeyRef.current !== targetKey
       ) {
-        autoFetchedSkillKeys.current.delete(targetKey);
         return;
       }
       setResourceError(
@@ -314,10 +228,6 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
     }
   };
 
-  const hasCachedResources = Boolean(
-    resourceCache && Array.isArray(resourceCache.resources) && resourceCache.resources.length > 0
-  );
-
   // Auto-fetch verified free resources when skill has no cached resources yet
   useEffect(() => {
     if (
@@ -325,7 +235,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
       activeSkill &&
       currentSkillKey &&
       cacheLoadedForKey === currentSkillKey &&
-      !hasCachedResources &&
+      resourceCache === null &&
       !loadingSkillKey &&
       !resourceError &&
       !autoFetchedSkillKeys.current.has(currentSkillKey)
@@ -333,7 +243,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
       autoFetchedSkillKeys.current.add(currentSkillKey);
       void handleFetchResources(false);
     }
-  }, [currentSkillKey, cacheLoadedForKey, hasCachedResources, loadingSkillKey, resourceError]);
+  }, [currentSkillKey, cacheLoadedForKey, resourceCache, loadingSkillKey, resourceError]);
 
   const handleSaveNotes = async () => {
     if (!activeSkill) return;
@@ -343,54 +253,52 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
       await onSaveNotes(activeSkill, notesDraft);
       setNotesSavedBanner(true);
     } catch (err) {
-      setResourceError(formatFirestoreErrorMessage(err, 'Unable to save notes.'));
+      setResourceError(err instanceof Error ? err.message : 'Unable to save notes.');
     } finally {
       setSavingNotes(false);
     }
   };
 
-  const handleGeneratePractice = async (forceRefresh = false) => {
-    if (!activePlan || !activeSkill || !currentSkillKey) return;
-    setPracticeError(null);
-    setLoadingPracticeKey(currentSkillKey);
-    try {
-      const questions = await fetchSkillPracticeQuestions({
-        skillName: activeSkill.name,
-        careerTitle: activePlan.careerTitle,
-        skillLevel,
-        phase: activeSkill.phase,
-        forceRefresh,
-      });
-      setPracticeByKey((prev) => ({ ...prev, [currentSkillKey]: questions }));
-      setPracticeFilter('all');
-    } catch (err) {
-      setPracticeError(
-        formatFirestoreErrorMessage(err, 'Unable to generate practice questions right now.')
+  const handleSaveCustomResource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSkill) return;
+    const title = customTitle.trim();
+    const rawUrl = customUrl.trim();
+    if (!title || !rawUrl) {
+      setResourceError('Enter both a resource title and a valid https:// URL.');
+      return;
+    }
+    if (!isValidHttpsUrl(rawUrl)) {
+      setResourceError(
+        'Please enter a valid public https:// URL (for example, https://react.dev/learn).'
       );
+      return;
+    }
+    const parsedUrl = new URL(rawUrl);
+
+    setResourceError(null);
+    setSavingCustomResource(true);
+    try {
+      const resource: LearningResource = {
+        title: title.slice(0, 140),
+        url: parsedUrl.toString(),
+        provider: customProvider.trim().slice(0, 60) || parsedUrl.hostname.replace(/^www\./, ''),
+        type: customType,
+        isFree: true,
+        description: `Student-bookmarked study reference for ${activeSkill.name}.`,
+      };
+      await onAddCustomResource(activeSkill, resourceCache, resource);
+      setCustomTitle('');
+      setCustomUrl('');
+      setCustomProvider('');
+      setCustomType('Course');
+      setShowAddResourceForm(false);
+    } catch (err) {
+      setResourceError(err instanceof Error ? err.message : 'Unable to save custom resource.');
     } finally {
-      setLoadingPracticeKey(null);
+      setSavingCustomResource(false);
     }
   };
-
-  const activePracticeQuestions = useMemo(() => {
-    if (!currentSkillKey) return [];
-    return practiceByKey[currentSkillKey] || [];
-  }, [currentSkillKey, practiceByKey]);
-
-  const filteredPracticeQuestions = useMemo(() => {
-    if (practiceFilter === 'all') return activePracticeQuestions;
-    return activePracticeQuestions.filter((q) => q.difficulty === practiceFilter);
-  }, [activePracticeQuestions, practiceFilter]);
-
-  const practiceMastery = useMemo(() => {
-    if (!currentSkillKey || activePracticeQuestions.length === 0) {
-      return { confident: 0, total: 0 };
-    }
-    const confident = activePracticeQuestions.filter(
-      (q) => confidenceRatings[`${currentSkillKey}:${q.id}`] === 'confident'
-    ).length;
-    return { confident, total: activePracticeQuestions.length };
-  }, [currentSkillKey, activePracticeQuestions, confidenceRatings]);
 
   const filteredSkills = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -541,83 +449,6 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
                 </button>
               </div>
 
-              {/* Compact Focus Study Timer */}
-              <div className="mb-4 px-4 py-3 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <Timer className="w-4 h-4 text-blue-700 shrink-0" aria-hidden="true" />
-                  <div>
-                    <p className="text-xs font-semibold text-slate-800">Focus Study Timer</p>
-                    <p className="text-[11px] text-slate-500">
-                      {timerSecondsLeft === 0
-                        ? 'Session complete! Take a short break.'
-                        : `Studying ${activeSkill.name}`}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md text-[11px]">
-                    {[15, 25, 45].map((mins) => (
-                      <button
-                        key={mins}
-                        type="button"
-                        onClick={() => {
-                          setTimerRunning(false);
-                          setTimerPresetMinutes(mins);
-                          setTimerSecondsLeft(mins * 60);
-                        }}
-                        className={`px-2 py-1 rounded font-mono tabular-nums transition-colors ${
-                          timerPresetMinutes === mins
-                            ? 'bg-blue-50 text-blue-800 font-semibold'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {mins}m
-                      </button>
-                    ))}
-                  </div>
-
-                  <span className="font-mono text-sm font-bold tabular-nums text-slate-900 px-2 min-w-[56px] text-center">
-                    {formatTimerClock(timerSecondsLeft)}
-                  </span>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (timerSecondsLeft === 0) {
-                        setTimerSecondsLeft(timerPresetMinutes * 60);
-                      }
-                      setTimerRunning((prev) => !prev);
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md transition-colors whitespace-nowrap"
-                  >
-                    {timerRunning ? (
-                      <>
-                        <Pause className="w-3 h-3" aria-hidden="true" />
-                        Pause
-                      </>
-                    ) : (
-                      <>
-                        <Play className="w-3 h-3" aria-hidden="true" />
-                        Start
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    aria-label="Reset study timer"
-                    onClick={() => {
-                      setTimerRunning(false);
-                      setTimerSecondsLeft(timerPresetMinutes * 60);
-                    }}
-                    className="p-1.5 text-slate-500 hover:text-slate-900 bg-white border border-slate-200 rounded-md transition-colors"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-
               <p className="text-sm text-slate-700 leading-relaxed mb-4">
                 <strong className="font-semibold text-slate-900">Practical Goal: </strong>
                 {activeSkill.learningOpportunity}
@@ -654,7 +485,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
 
             {/* Search-Grounded Free Learning Resources */}
             <div className="bg-white border border-slate-200 rounded-xl p-6">
-              <div className="flex items-center justify-between gap-4 mb-4">
+              <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
                 <div>
                   <h3 className="font-display text-lg font-bold text-slate-900">
                     Verified Free Learning Resources
@@ -663,7 +494,86 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
                     Curated and link-verified free courses prioritizing NPTEL, YouTube courses, and official docs
                   </p>
                 </div>
+                {(resourceCache?.resources?.length ?? 0) < 15 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAddResourceForm((prev) => !prev)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                    {showAddResourceForm ? 'Close Form' : 'Add Custom Resource'}
+                  </button>
+                )}
               </div>
+
+              {showAddResourceForm && (
+                <form
+                  onSubmit={(e) => void handleSaveCustomResource(e)}
+                  className="mb-5 p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+                >
+                  <p className="text-xs font-semibold text-slate-800">
+                    Save Your Own Study Link for {activeSkill.name}
+                  </p>
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    <input
+                      type="text"
+                      required
+                      maxLength={140}
+                      value={customTitle}
+                      onChange={(e) => setCustomTitle(e.target.value)}
+                      placeholder="Resource title (e.g., Official Docs Guide)"
+                      aria-label="Custom resource title"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                    />
+                    <input
+                      type="url"
+                      required
+                      value={customUrl}
+                      onChange={(e) => setCustomUrl(e.target.value)}
+                      placeholder="https://..."
+                      aria-label="Custom resource URL"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                    />
+                    <input
+                      type="text"
+                      maxLength={60}
+                      value={customProvider}
+                      onChange={(e) => setCustomProvider(e.target.value)}
+                      placeholder="Provider (e.g., NPTEL, YouTube, MDN)"
+                      aria-label="Custom resource provider"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                    />
+                    <select
+                      value={customType}
+                      onChange={(e) => setCustomType(e.target.value as LearningResourceType)}
+                      aria-label="Custom resource type"
+                      className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:border-blue-600"
+                    >
+                      <option value="Course">Course</option>
+                      <option value="Video Lecture">Video Lecture</option>
+                      <option value="Documentation">Documentation</option>
+                      <option value="Interactive Practice">Interactive Practice</option>
+                      <option value="Article">Article</option>
+                    </select>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAddResourceForm(false)}
+                      className="px-3 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={savingCustomResource}
+                      className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors disabled:opacity-50"
+                    >
+                      {savingCustomResource ? 'Saving...' : 'Save Resource Link'}
+                    </button>
+                  </div>
+                </form>
+              )}
 
               {resourceError && (
                 <div
@@ -684,7 +594,7 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
                 </div>
               )}
 
-              {(loadingResources || isCheckingCache) && !hasCachedResources ? (
+              {(loadingResources || isCheckingCache) && !resourceCache ? (
                 <div className="space-y-4" aria-busy="true">
                   <div className="flex items-center justify-between gap-3 px-4 py-3 bg-slate-50 border border-slate-200 rounded-lg">
                     <p className="text-xs font-medium text-slate-600">
@@ -708,23 +618,8 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
                     <div className="h-24 bg-slate-100 rounded-lg" />
                   </div>
                 </div>
-              ) : hasCachedResources && resourceCache ? (
+              ) : resourceCache ? (
                 <div className="space-y-6">
-                  {loadingResources && (
-                    <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-blue-50 border border-blue-200 rounded-lg">
-                      <p className="text-xs font-medium text-blue-800">
-                        Refreshing verified free learning links for {activeSkill.name}...
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleCancelFetch}
-                        className="text-xs font-semibold text-blue-900 underline whitespace-nowrap shrink-0"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-
                   <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
                     <h4 className="text-xs font-semibold text-slate-700 mb-1.5">
                       Recommended Study Approach
@@ -735,76 +630,66 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
                   </div>
 
                   <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
-                    {resourceCache.resources.map((res, idx) => {
-                      const safeUrl = isSafeHttpUrl(res.url || '');
-                      return (
-                        <div
-                          key={`${res.url}-${idx}`}
-                          className="p-4 sm:p-5 bg-white hover:bg-slate-50/70 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs text-slate-500 mb-1">
-                              <span className="font-semibold text-slate-700">{res.provider}</span>
-                              <span aria-hidden="true"> · </span>
-                              <span>{res.type}</span>
-                              <span aria-hidden="true"> · </span>
-                              <span className="font-medium text-emerald-700">
-                                {res.isFree ? 'Free Resource' : 'Audit Available'}
-                              </span>
+                    {resourceCache.resources.map((res, idx) => (
+                      <div
+                        key={`${res.url}-${idx}`}
+                        className="p-4 sm:p-5 bg-white hover:bg-slate-50/70 transition-colors flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs text-slate-500 mb-1">
+                            <span className="font-semibold text-slate-700">{res.provider}</span>
+                            <span aria-hidden="true"> · </span>
+                            <span>{res.type}</span>
+                            <span aria-hidden="true"> · </span>
+                            <span className="font-medium text-emerald-700">
+                              {res.isFree ? 'Free Resource' : 'Audit Available'}
+                            </span>
+                          </p>
+                          <h4 className="text-sm font-semibold text-slate-900 mb-1">
+                            {res.title}
+                          </h4>
+                          {res.description && (
+                            <p className="text-xs text-slate-600 leading-relaxed">
+                              {res.description}
                             </p>
-                            <h4 className="text-sm font-semibold text-slate-900 mb-1">
-                              {res.title}
-                            </h4>
-                            {res.description && (
-                              <p className="text-xs text-slate-600 leading-relaxed">
-                                {res.description}
-                              </p>
-                            )}
-                          </div>
-                          {safeUrl && (
-                            <a
-                              href={safeUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-                            >
-                              Open Link
-                              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                            </a>
                           )}
                         </div>
-                      );
-                    })}
+                        <a
+                          href={res.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+                        >
+                          Open Link
+                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                        </a>
+                      </div>
+                    ))}
                   </div>
 
-                  {Array.isArray(resourceCache.groundingSources) &&
-                    resourceCache.groundingSources.length > 0 && (
-                      <div className="border-t border-slate-100 pt-4">
-                        <h4 className="text-xs font-semibold text-slate-500 mb-2 flex items-center gap-1.5">
-                          <Globe className="w-3.5 h-3.5" aria-hidden="true" />
-                          Verified Source Links
-                        </h4>
-                        <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
-                          {resourceCache.groundingSources.map((src, idx) => {
-                            const safeSrcUrl = isSafeHttpUrl(src.url || '');
-                            if (!safeSrcUrl) return null;
-                            return (
-                              <li key={`${src.url}-${idx}`}>
-                                <a
-                                  href={safeSrcUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="text-slate-600 hover:text-blue-700 underline inline-flex items-center gap-1"
-                                >
-                                  <span className="truncate max-w-[220px]">{src.title}</span>
-                                  <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                </a>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      </div>
-                    )}
+                  {resourceCache.groundingSources.length > 0 && (
+                    <div className="border-t border-slate-100 pt-4">
+                      <h4 className="text-xs font-semibold text-slate-500 mb-2 flex items-center gap-1.5">
+                        <Globe className="w-3.5 h-3.5" aria-hidden="true" />
+                        Verified Source Links
+                      </h4>
+                      <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-xs">
+                        {resourceCache.groundingSources.map((src, idx) => (
+                          <li key={`${src.url}-${idx}`}>
+                            <a
+                              href={src.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="text-slate-600 hover:text-blue-700 underline inline-flex items-center gap-1"
+                            >
+                              <span className="truncate max-w-[220px]">{src.title}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="p-6 border border-slate-200 rounded-lg text-center">
@@ -821,198 +706,6 @@ export const SkillDevelopmentModule: React.FC<SkillDevelopmentModuleProps> = ({
                     Find Free Resources
                   </button>
                 </div>
-              )}
-            </div>
-
-            {/* Practice & Interview Readiness Check */}
-            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-                <div>
-                  <h3 className="font-display text-lg font-bold text-slate-900 flex items-center gap-2">
-                    <HelpCircle className="w-4 h-4 text-blue-700" aria-hidden="true" />
-                    Interview & Concept Readiness Check
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Test your understanding of {activeSkill.name} with internship-style questions and talking points
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={Boolean(currentSkillKey && loadingPracticeKey === currentSkillKey)}
-                  onClick={() =>
-                    void handleGeneratePractice(Boolean(activePracticeQuestions.length > 0))
-                  }
-                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`w-3.5 h-3.5 ${
-                      currentSkillKey && loadingPracticeKey === currentSkillKey ? 'animate-spin' : ''
-                    }`}
-                    aria-hidden="true"
-                  />
-                  {currentSkillKey && loadingPracticeKey === currentSkillKey
-                    ? 'Generating...'
-                    : activePracticeQuestions.length
-                      ? 'New Question Set'
-                      : 'Generate Practice Questions'}
-                </button>
-              </div>
-
-              {practiceError && (
-                <div
-                  role="alert"
-                  className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-start justify-between gap-3 text-xs text-red-800"
-                >
-                  <span>{practiceError}</span>
-                  <button
-                    type="button"
-                    onClick={() => void handleGeneratePractice(true)}
-                    className="font-semibold underline whitespace-nowrap shrink-0"
-                  >
-                    Retry
-                  </button>
-                </div>
-              )}
-
-              {currentSkillKey && loadingPracticeKey === currentSkillKey ? (
-                <div className="space-y-3 animate-pulse" aria-busy="true">
-                  <div className="h-20 bg-slate-100 rounded-lg" />
-                  <div className="h-20 bg-slate-100 rounded-lg" />
-                </div>
-              ) : activePracticeQuestions.length > 0 && currentSkillKey ? (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
-                      {(['all', 'Core', 'Applied', 'Scenario'] as const).map((lvl) => (
-                        <button
-                          key={lvl}
-                          type="button"
-                          onClick={() => setPracticeFilter(lvl)}
-                          className={`px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
-                            practiceFilter === lvl
-                              ? 'bg-white text-slate-900 shadow-sm'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          {lvl === 'all' ? `All (${activePracticeQuestions.length})` : lvl}
-                        </button>
-                      ))}
-                    </div>
-                    <span className="text-xs font-mono tabular-nums text-slate-600">
-                      Mastery: <strong className="text-emerald-700">{practiceMastery.confident}</strong>/
-                      {practiceMastery.total} confident
-                    </span>
-                  </div>
-
-                  <div className="space-y-3">
-                    {filteredPracticeQuestions.map((q, idx) => {
-                      const key = `${currentSkillKey}:${q.id}`;
-                      const isOpen = Boolean(revealedAnswers[key]);
-                      const rating = confidenceRatings[key];
-
-                      return (
-                        <div key={q.id} className="border border-slate-200 rounded-xl p-4 space-y-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="space-y-1">
-                            <p className="text-xs text-slate-500 font-medium">
-                              Q{idx + 1} · {q.difficulty} · {q.conceptTested}
-                            </p>
-                            <p className="text-sm font-semibold text-slate-900 leading-snug">
-                              {q.question}
-                            </p>
-                          </div>
-                          {rating && (
-                            <span
-                              className={`text-[11px] font-semibold px-2 py-0.5 rounded shrink-0 ${
-                                rating === 'confident'
-                                  ? 'bg-emerald-50 text-emerald-700'
-                                  : 'bg-amber-50 text-amber-700'
-                              }`}
-                            >
-                              {rating === 'confident' ? 'Confident' : 'Needs Review'}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRevealedAnswers((prev) => ({ ...prev, [key]: !prev[key] }))
-                            }
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 hover:underline"
-                          >
-                            {isOpen ? (
-                              <>
-                                Hide Model Answer
-                                <ChevronUp className="w-3.5 h-3.5" aria-hidden="true" />
-                              </>
-                            ) : (
-                              <>
-                                Reveal Model Answer & Talking Points
-                                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
-                              </>
-                            )}
-                          </button>
-
-                          <div className="flex items-center gap-2 text-xs">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setConfidenceRatings((prev) => ({ ...prev, [key]: 'review' }))
-                              }
-                              className={`px-2.5 py-1 rounded border transition-colors ${
-                                rating === 'review'
-                                  ? 'bg-amber-50 text-amber-800 border-amber-300 font-medium'
-                                  : 'text-slate-600 border-slate-200 hover:bg-slate-50'
-                              }`}
-                            >
-                              Needs Review
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setConfidenceRatings((prev) => ({ ...prev, [key]: 'confident' }))
-                              }
-                              className={`px-2.5 py-1 rounded border transition-colors ${
-                                rating === 'confident'
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300 font-medium'
-                                  : 'text-slate-600 border-slate-200 hover:bg-slate-50'
-                              }`}
-                            >
-                              Got It
-                            </button>
-                          </div>
-                        </div>
-
-                        {isOpen && (
-                          <div className="pt-3 border-t border-slate-100 space-y-2 text-xs text-slate-700">
-                            <p className="leading-relaxed">
-                              <strong className="text-slate-900">Model Answer: </strong>
-                              {q.modelAnswer}
-                            </p>
-                            {q.talkingPoints.length > 0 && (
-                              <div>
-                                <p className="font-semibold text-slate-800 mb-1">Key Talking Points:</p>
-                                <ul className="list-disc pl-4 space-y-0.5 text-slate-600">
-                                  {q.talkingPoints.map((pt, pIdx) => (
-                                    <li key={pIdx}>{pt}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
-                <p className="text-xs text-slate-500">
-                  Click <strong>Generate Practice Questions</strong> above when you are ready to quiz yourself on {activeSkill.name}.
-                </p>
               )}
             </div>
 

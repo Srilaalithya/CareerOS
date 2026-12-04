@@ -1,54 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, BookOpen, Check, Compass, Copy, History, KeyRound, LogOut, Save, X } from 'lucide-react';
-import type { SkillLevel, StudentProfile, YearOfStudy } from '../types/career';
-import { formatFirestoreErrorMessage } from '../firebase';
-import { copyTextToClipboard } from '../utils/formatters';
+import React, { useEffect, useState } from 'react';
+import { ArrowRight, BookOpen, Check, Compass, Copy, KeyRound, Save, X } from 'lucide-react';
+import type { RecentStudentEntry, SkillLevel, StudentProfile, YearOfStudy } from '../types/career';
 import { TagInput } from './TagInput';
-
-const RECENT_PROFILES_KEY = 'careeros_recent_students';
-
-interface RecentStudentEntry {
-  studentId: string;
-  name: string;
-  branch: string;
-  yearOfStudy: YearOfStudy;
-  skillLevel: SkillLevel;
-}
-
-function loadRecentStudents(): RecentStudentEntry[] {
-  try {
-    const raw = window.localStorage.getItem(RECENT_PROFILES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.slice(0, 5) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRecentStudent(profile: StudentProfile): RecentStudentEntry[] {
-  const existing = loadRecentStudents().filter((r) => r.studentId !== profile.studentId);
-  const next: RecentStudentEntry[] = [
-    {
-      studentId: profile.studentId,
-      name: profile.name,
-      branch: profile.branch,
-      yearOfStudy: profile.yearOfStudy,
-      skillLevel: profile.skillLevel,
-    },
-    ...existing,
-  ].slice(0, 5);
-  try {
-    window.localStorage.setItem(RECENT_PROFILES_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota errors
-  }
-  return next;
-}
 
 interface StudentLoginModuleProps {
   profile: StudentProfile | null;
   showOnboardingForm: boolean;
+  logoutNotice?: string | null;
+  onDismissLogoutNotice?: () => void;
+  recentStudents?: RecentStudentEntry[];
+  onRemoveRecentStudent?: (studentId: string) => void;
   onStartOnboarding: () => void;
   onCancelOnboarding: () => void;
   onResumeById: (studentId: string) => Promise<void>;
@@ -62,7 +23,6 @@ interface StudentLoginModuleProps {
     careerInterests: string[];
   }) => Promise<void>;
   onGoToCareers: () => void;
-  onLogout: () => void;
 }
 
 const YEARS: YearOfStudy[] = ['1st Year', '2nd Year', '3rd Year', '4th Year', 'Graduate'];
@@ -117,12 +77,15 @@ const CAREER_SUGGESTIONS = [
 export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
   profile,
   showOnboardingForm,
+  logoutNotice,
+  onDismissLogoutNotice,
+  recentStudents = [],
+  onRemoveRecentStudent,
   onStartOnboarding,
   onCancelOnboarding,
   onResumeById,
   onCreateOrSaveProfile,
   onGoToCareers,
-  onLogout,
 }) => {
   const [name, setName] = useState(profile?.name || '');
   const [yearOfStudy, setYearOfStudy] = useState<YearOfStudy>(profile?.yearOfStudy || '2nd Year');
@@ -140,7 +103,6 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
-  const [recentProfiles, setRecentProfiles] = useState<RecentStudentEntry[]>(loadRecentStudents);
 
   useEffect(() => {
     if (profile) {
@@ -151,7 +113,6 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
       setCurrentSkills(profile.currentSkills || []);
       setAreasOfInterest(profile.areasOfInterest || []);
       setCareerInterests(profile.careerInterests || []);
-      setRecentProfiles(saveRecentStudent(profile));
     } else {
       setName('');
       setYearOfStudy('2nd Year');
@@ -163,19 +124,14 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
     }
   }, [profile]);
 
-  const handleResumeWithId = async (targetId: string) => {
+  const handleQuickResume = async (targetId: string) => {
     setResumeError(null);
-    const cleaned = targetId.trim();
-    if (!cleaned) {
-      setResumeError('Enter your Student ID (for example, COS-7K9M2P4Q8R).');
-      return;
-    }
     setResuming(true);
     try {
-      await onResumeById(cleaned);
+      await onResumeById(targetId);
     } catch (err) {
       setResumeError(
-        formatFirestoreErrorMessage(err, 'Unable to find a student profile for that ID.')
+        err instanceof Error ? err.message : 'Unable to find a student profile for that ID.'
       );
     } finally {
       setResuming(false);
@@ -184,43 +140,25 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
 
   const handleResumeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    await handleResumeWithId(resumeIdInput);
-  };
-
-  const handleRemoveRecent = (targetId: string) => {
-    const next = recentProfiles.filter((entry) => entry.studentId !== targetId);
-    setRecentProfiles(next);
-    try {
-      window.localStorage.setItem(RECENT_PROFILES_KEY, JSON.stringify(next));
-    } catch {
-      // ignore storage quota errors
+    setResumeError(null);
+    const cleaned = resumeIdInput.trim();
+    if (!cleaned) {
+      setResumeError('Enter your Student ID (for example, COS-7K9M2P4Q8R).');
+      return;
     }
+    await handleQuickResume(cleaned);
   };
 
   const handleCopyId = async () => {
     if (!profile?.studentId) return;
-    const copied = await copyTextToClipboard(profile.studentId);
-    if (copied) {
+    try {
+      await navigator.clipboard.writeText(profile.studentId);
       setCopiedId(true);
       window.setTimeout(() => setCopiedId(false), 2000);
+    } catch {
+      // Fallback: ignore if clipboard is unavailable
     }
   };
-
-  const profileCompleteness = useMemo(() => {
-    const checks = [
-      name.trim().length > 0,
-      branch.trim().length > 0,
-      currentSkills.length > 0,
-      areasOfInterest.length > 0,
-      careerInterests.length > 0,
-    ];
-    const completed = checks.filter(Boolean).length;
-    return {
-      completed,
-      total: checks.length,
-      percent: Math.round((completed / checks.length) * 100),
-    };
-  }, [name, branch, currentSkills.length, areasOfInterest.length, careerInterests.length]);
 
   const handleSubmit = async (e: React.FormEvent, proceedToCareers: boolean) => {
     e.preventDefault();
@@ -260,7 +198,7 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
         onGoToCareers();
       }
     } catch (err) {
-      setFormError(formatFirestoreErrorMessage(err, 'Unable to save profile.'));
+      setFormError(err instanceof Error ? err.message : 'Unable to save profile.');
     } finally {
       setSaving(false);
     }
@@ -270,6 +208,28 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
   if (!profile && !showOnboardingForm) {
     return (
       <section className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12 lg:py-20">
+        {logoutNotice && (
+          <div
+            role="status"
+            className="mb-8 p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between gap-4 text-sm text-emerald-900"
+          >
+            <span className="inline-flex items-center gap-2 font-medium">
+              <Check className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+              {logoutNotice}
+            </span>
+            {onDismissLogoutNotice && (
+              <button
+                type="button"
+                onClick={onDismissLogoutNotice}
+                aria-label="Dismiss notice"
+                className="p-1 text-emerald-700 hover:text-emerald-950 rounded transition-colors shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="grid lg:grid-cols-12 gap-10 lg:gap-12 items-start pb-12 border-b border-slate-200">
           <div className="lg:col-span-7">
             <p className="text-xs font-medium text-blue-700 mb-3">
@@ -332,43 +292,44 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
               </p>
             )}
 
-            {recentProfiles.length > 0 && (
-              <div className="mt-5 pt-4 border-t border-slate-100 space-y-2.5">
-                <p className="text-xs font-semibold text-slate-600 flex items-center gap-1.5">
-                  <History className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+            {recentStudents.length > 0 && (
+              <div className="mt-5 pt-4 border-t border-slate-200">
+                <p className="text-xs font-semibold text-slate-700 mb-2">
                   Recent Profiles on This Browser
                 </p>
-                <div className="space-y-1.5">
-                  {recentProfiles.map((entry) => (
-                    <div
+                <ul className="space-y-2">
+                  {recentStudents.map((entry) => (
+                    <li
                       key={entry.studentId}
-                      className="flex items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200/80 rounded-lg hover:border-blue-300 transition-colors"
+                      className="flex items-center justify-between gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg"
                     >
                       <button
                         type="button"
                         disabled={resuming}
-                        onClick={() => void handleResumeWithId(entry.studentId)}
-                        className="text-left min-w-0 flex-1 disabled:opacity-50"
+                        onClick={() => void handleQuickResume(entry.studentId)}
+                        className="text-left min-w-0 flex-1 hover:text-blue-700 transition-colors disabled:opacity-50"
                       >
                         <p className="text-xs font-semibold text-slate-900 truncate">
                           {entry.name}
                         </p>
                         <p className="text-[11px] text-slate-500 truncate">
-                          <span className="font-mono text-slate-700">{entry.studentId}</span> ·{' '}
-                          {entry.yearOfStudy} · {entry.branch}
+                          <span className="font-mono">{entry.studentId}</span>
+                          {entry.branch ? ` · ${entry.branch}` : ''}
                         </p>
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveRecent(entry.studentId)}
-                        aria-label={`Remove saved ID ${entry.studentId}`}
-                        className="p-1 text-slate-400 hover:text-red-600 rounded shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
+                      {onRemoveRecentStudent && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveRecentStudent(entry.studentId)}
+                          aria-label={`Remove ${entry.name} from recent profiles`}
+                          className="text-[11px] font-medium text-slate-500 hover:text-slate-800 px-2 py-1 rounded hover:bg-slate-200/60 transition-colors shrink-0"
+                        >
+                          Remove
+                        </button>
+                      )}
+                    </li>
                   ))}
-                </div>
+                </ul>
               </div>
             )}
           </div>
@@ -461,24 +422,14 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
             </button>
           )}
           {profile && (
-            <>
-              <button
-                type="button"
-                onClick={onGoToCareers}
-                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-              >
-                <Compass className="w-4 h-4" aria-hidden="true" />
-                View Career Suggestions
-              </button>
-              <button
-                type="button"
-                onClick={onLogout}
-                className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-              >
-                <LogOut className="w-4 h-4" aria-hidden="true" />
-                Log out
-              </button>
-            </>
+            <button
+              type="button"
+              onClick={onGoToCareers}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded-lg transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+            >
+              <Compass className="w-4 h-4" aria-hidden="true" />
+              View Career Suggestions
+            </button>
           )}
         </div>
       </div>
@@ -487,26 +438,6 @@ export const StudentLoginModule: React.FC<StudentLoginModuleProps> = ({
         onSubmit={(e) => handleSubmit(e, true)}
         className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-8"
       >
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-          <div>
-            <p className="text-xs font-semibold text-slate-800">Profile Signals for AI Matching</p>
-            <p className="text-xs text-slate-500">
-              Stronger skill and interest inputs improve career path accuracy.
-            </p>
-          </div>
-          <div className="flex items-center gap-3 shrink-0">
-            <div className="w-28 h-1.5 bg-slate-100 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-blue-700 rounded-full transition-all"
-                style={{ width: `${profileCompleteness.percent}%` }}
-              />
-            </div>
-            <span className="text-xs font-mono tabular-nums font-semibold text-slate-700">
-              {profileCompleteness.completed}/{profileCompleteness.total} ready
-            </span>
-          </div>
-        </div>
-
         {formError && (
           <div
             role="alert"
